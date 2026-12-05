@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2021"
+authors = ["DeAlNu <129713355+DeAlNu@users.noreply.github.com>"]
+license = "MIT"
+repository = "https://github.com/DeAlNu/vayulyn"
+keywords = ["download-manager", "downloader", "http", "rust", "cross-platform"]
+categories = ["network-programming", "command-line-utilities"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"

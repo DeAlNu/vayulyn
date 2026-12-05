@@ -1,0 +1,34 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# Node / Frontend / Tauri (Phase 1+)
+node_modules/
+dist/
+dist-ssr/
+*.local
+apps/desktop/src-tauri/gen/
+apps/desktop/src-tauri/target/
+
+# SQLite / Runtime state
+*.db
+*.db-shm
+*.db-wal
+*.vayulyn.part
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini

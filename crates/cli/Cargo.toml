@@ -1,0 +1,20 @@
+[package]
+name = "vayulyn-cli"
+description = "Command-line interface and engine testbench for Vayulyn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "vayulyn"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+vayulyn-core = { path = "../core" }

@@ -1,0 +1,15 @@
+[package]
+name = "vayulyn-core"
+description = "Memory-safe, cross-platform core download engine for Vayulyn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
