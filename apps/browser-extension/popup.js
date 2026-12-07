@@ -1,5 +1,8 @@
 const statusPill = document.getElementById("status-pill");
 const toggleIntercept = document.getElementById("toggle-intercept");
+const toggleSilent = document.getElementById("toggle-silent");
+const toggleFloating = document.getElementById("toggle-floating");
+const grabPageBtn = document.getElementById("grab-page-btn");
 const quickUrlInput = document.getElementById("quick-url");
 const sendBtn = document.getElementById("send-btn");
 const feedback = document.getElementById("feedback");
@@ -11,9 +14,11 @@ chrome.runtime.sendMessage({ type: "GET_STATE" }, (state) => {
   if (!state) return;
   activeTabUrl = state.tabUrl || "";
   toggleIntercept.checked = Boolean(state.interceptEnabled);
+  toggleSilent.checked = Boolean(state.silentMode);
+  toggleFloating.checked = Boolean(state.floatingBtnEnabled);
 
   if (state.online) {
-    statusPill.textContent = "Desktop Online";
+    statusPill.textContent = `Desktop v${state.version || "0.6"}`;
     statusPill.className = "pill online";
   } else {
     statusPill.textContent = "Desktop Offline";
@@ -25,9 +30,40 @@ chrome.runtime.sendMessage({ type: "GET_STATE" }, (state) => {
 
 toggleIntercept.addEventListener("change", () => {
   chrome.runtime.sendMessage({
-    type: "SET_INTERCEPT",
-    enabled: toggleIntercept.checked,
+    type: "UPDATE_SETTINGS",
+    patch: { interceptEnabled: toggleIntercept.checked },
   });
+});
+
+toggleSilent.addEventListener("change", () => {
+  chrome.runtime.sendMessage({
+    type: "UPDATE_SETTINGS",
+    patch: { silentMode: toggleSilent.checked },
+  });
+});
+
+toggleFloating.addEventListener("change", () => {
+  chrome.runtime.sendMessage({
+    type: "UPDATE_SETTINGS",
+    patch: { floatingBtnEnabled: toggleFloating.checked },
+  });
+});
+
+grabPageBtn.addEventListener("click", () => {
+  if (!activeTabUrl || !/^https?:\/\//i.test(activeTabUrl)) {
+    feedback.textContent = "Open an HTTP/HTTPS video page first.";
+    return;
+  }
+  feedback.textContent = "Opening Video Grabber in Vayulyn...";
+  chrome.runtime.sendMessage(
+    { type: "GRAB_PAGE_VIDEO", pageUrl: activeTabUrl },
+    (resp) => {
+      feedback.textContent =
+        resp && resp.ok
+          ? "Opened in Vayulyn Desktop!"
+          : "Start Vayulyn Desktop first.";
+    }
+  );
 });
 
 sendBtn.addEventListener("click", () => {
@@ -38,7 +74,7 @@ sendBtn.addEventListener("click", () => {
     { type: "SEND_URL", url, referrer: activeTabUrl },
     (resp) => {
       if (resp && resp.ok) {
-        feedback.textContent = "Queued in Vayulyn Desktop!";
+        feedback.textContent = "Opened in Vayulyn Desktop!";
         quickUrlInput.value = "";
       } else {
         feedback.textContent = "Start Vayulyn Desktop first.";
@@ -50,7 +86,7 @@ sendBtn.addEventListener("click", () => {
 function renderMedia(items) {
   if (!items.length) {
     mediaList.innerHTML =
-      '<div class="empty">No HLS/DASH streams detected on this tab yet.</div>';
+      '<div class="empty">No streams detected on this tab yet.</div>';
     return;
   }
   mediaList.innerHTML = "";

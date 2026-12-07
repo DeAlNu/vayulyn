@@ -28,6 +28,11 @@ interface Props {
   defaultConnections: number;
   initialTab?: ModalTab;
   initialUrl?: string;
+  initialFilename?: string;
+  initialReferrer?: string;
+  initialHeaders?: Record<string, string>;
+  initialBatchText?: string;
+  autoProbe?: boolean;
   onClose: () => void;
   onSubmit: (payload: AddDownloadPayload) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -39,6 +44,11 @@ export const AddDownloadModal: React.FC<Props> = ({
   defaultConnections,
   initialTab = "direct",
   initialUrl = "",
+  initialFilename = "",
+  initialReferrer = "",
+  initialHeaders,
+  initialBatchText = "",
+  autoProbe = false,
   onClose,
   onSubmit,
   onNotify,
@@ -48,12 +58,18 @@ export const AddDownloadModal: React.FC<Props> = ({
 
   // Direct / HLS / DASH state
   const [url, setUrl] = useState(initialUrl);
-  const [filename, setFilename] = useState("");
+  const [filename, setFilename] = useState(initialFilename);
   const [saveDir, setSaveDir] = useState(defaultDir);
   const [connections, setConnections] = useState(defaultConnections);
   const [speedLimitKib, setSpeedLimitKib] = useState("");
-  const [referrer, setReferrer] = useState("");
-  const [customHeadersText, setCustomHeadersText] = useState("");
+  const [referrer, setReferrer] = useState(initialReferrer);
+  const [customHeadersText, setCustomHeadersText] = useState(() =>
+    initialHeaders
+      ? Object.entries(initialHeaders)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join("\n")
+      : ""
+  );
   const [checksumAlgo, setChecksumAlgo] = useState<ChecksumAlgorithm>("sha256");
   const [checksumHex, setChecksumHex] = useState("");
   const [probe, setProbe] = useState<ProbeMetadata | null>(null);
@@ -70,7 +86,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [audioOnly, setAudioOnly] = useState(false);
 
   // Batch / LinkGrabber state
-  const [batchText, setBatchText] = useState("");
+  const [batchText, setBatchText] = useState(initialBatchText);
   const [expandedUrls, setExpandedUrls] = useState<string[]>([]);
   const [startBatchNow, setStartBatchNow] = useState(true);
 
@@ -78,7 +94,39 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void api.getSidecarStatus().then(setSidecars).catch(() => {});
+    void api.getSidecarStatus().then((status) => {
+      setSidecars(status);
+      if (autoProbe && initialTab === "media" && initialUrl && status.ytdlp_available) {
+        setProbing(true);
+        void api
+          .probeMediaYtdlp(initialUrl)
+          .then(setMediaInfo)
+          .catch((e) => setError(String(e)))
+          .finally(() => setProbing(false));
+      }
+    }).catch(() => {});
+
+    if (autoProbe && initialTab === "direct" && initialUrl) {
+      const lower = initialUrl.toLowerCase();
+      if (!lower.includes(".m3u8") && !lower.includes(".mpd")) {
+        setProbing(true);
+        void api
+          .probeUrl(initialUrl, initialHeaders ?? {})
+          .then((meta) => {
+            setProbe(meta);
+            setFilename((prev) => prev.trim() || meta.filename);
+          })
+          .catch(() => {})
+          .finally(() => setProbing(false));
+      }
+    }
+
+    if (autoProbe && initialTab === "batch" && initialBatchText) {
+      void api
+        .expandBatchUrls(initialBatchText)
+        .then(setExpandedUrls)
+        .catch(() => {});
+    }
   }, []);
 
   const parseHeadersText = (): Record<string, string> => {
@@ -188,12 +236,13 @@ export const AddDownloadModal: React.FC<Props> = ({
     try {
       await api.downloadMediaYtdlp(
         mediaUrl.trim(),
+        mediaInfo?.title ?? null,
         audioOnly ? null : selectedFormat,
         audioOnly,
         saveDir.trim() || undefined
       );
       onNotify(
-        `Media downloaded to ${saveDir || defaultDir} (${mediaInfo?.title ?? "video"})`
+        `Started media download: ${mediaInfo?.title ?? mediaUrl.trim()}`
       );
       onClose();
     } catch (err) {

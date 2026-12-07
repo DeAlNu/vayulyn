@@ -305,6 +305,200 @@ pub async fn probe_ytdlp_media(
     .map_err(|e| VayulynError::Io(io::Error::other(e)))?
 }
 
+/// Live progress snapshot parsed from `yt-dlp --newline` stdout lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct YtdlpProgress {
+    pub percent: f64,
+    pub total_bytes: Option<u64>,
+    pub speed_bps: u64,
+    pub eta_secs: Option<u64>,
+    pub destination: Option<PathBuf>,
+}
+
+/// Parses a `yt-dlp --newline` progress line such as:
+/// `[download]  42.3% of   48.12MiB at    5.14MiB/s ETA 00:05`
+#[must_use]
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<YtdlpProgress> {
+    let trimmed = line.trim();
+    if let Some(dest) = trimmed.strip_prefix("[download] Destination:") {
+        return Some(YtdlpProgress {
+            percent: 0.0,
+            total_bytes: None,
+            speed_bps: 0,
+            eta_secs: None,
+            destination: Some(PathBuf::from(dest.trim())),
+        });
+    }
+    if let Some(merged) = trimmed.strip_prefix("[Merger] Merging formats into \"") {
+        let cleaned = merged.trim_end_matches('"');
+        return Some(YtdlpProgress {
+            percent: 99.0,
+            total_bytes: None,
+            speed_bps: 0,
+            eta_secs: Some(0),
+            destination: Some(PathBuf::from(cleaned)),
+        });
+    }
+
+    let rest = trimmed.strip_prefix("[download]")?.trim();
+    let pct_end = rest.find('%')?;
+    let percent = rest[..pct_end].trim().parse::<f64>().ok()?;
+
+    let total_bytes = rest.find(" of ").and_then(|idx| {
+        let after = rest[idx + 4..].trim_start().trim_start_matches('~');
+        let token = after.split_whitespace().next()?;
+        parse_human_bytes(token)
+    });
+
+    let speed_bps = rest
+        .find(" at ")
+        .and_then(|idx| {
+            let after = rest[idx + 4..].trim_start();
+            let token = after.split_whitespace().next()?.trim_end_matches("/s");
+            parse_human_bytes(token)
+        })
+        .unwrap_or(0);
+
+    let eta_secs = rest.find("ETA ").and_then(|idx| {
+        let token = rest[idx + 4..].split_whitespace().next()?;
+        parse_mm_ss(token)
+    });
+
+    Some(YtdlpProgress {
+        percent,
+        total_bytes,
+        speed_bps,
+        eta_secs,
+        destination: None,
+    })
+}
+
+fn parse_human_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let units: &[(&str, f64)] = &[
+        ("GiB", 1024.0 * 1024.0 * 1024.0),
+        ("MiB", 1024.0 * 1024.0),
+        ("KiB", 1024.0),
+        ("GB", 1_000_000_000.0),
+        ("MB", 1_000_000.0),
+        ("KB", 1_000.0),
+        ("B", 1.0),
+    ];
+    for &(suffix, mult) in units {
+        if let Some(num_str) = s.strip_suffix(suffix) {
+            let val = num_str.trim().parse::<f64>().ok()?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            return Some((val * mult).max(0.0) as u64);
+        }
+    }
+    None
+}
+
+fn parse_mm_ss(raw: &str) -> Option<u64> {
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    match parts.len() {
+        2 => Some(parts[0].parse::<u64>().ok()? * 60 + parts[1].parse::<u64>().ok()?),
+        3 => Some(
+            parts[0].parse::<u64>().ok()? * 3600
+                + parts[1].parse::<u64>().ok()? * 60
+                + parts[2].parse::<u64>().ok()?,
+        ),
+        _ => None,
+    }
+}
+
+/// Streams a `yt-dlp` download line-by-line, invoking `on_progress` for live UI updates,
+/// and returns the final saved media file path on disk.
+pub async fn download_ytdlp_media_streaming<F>(
+    url: String,
+    format_spec: Option<String>,
+    audio_only: bool,
+    save_dir: PathBuf,
+    local_bin_dir: Option<PathBuf>,
+    mut on_progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(YtdlpProgress) + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        let bin = resolve_tool_binary("yt-dlp", local_bin_dir.as_deref()).ok_or_else(|| {
+            VayulynError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "yt-dlp is not installed",
+            ))
+        })?;
+        std::fs::create_dir_all(&save_dir)?;
+
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "--newline",
+            "--progress",
+            "--no-playlist",
+            "--no-warnings",
+            "-P",
+        ])
+        .arg(&save_dir)
+        .args([
+            "-o",
+            "%(title)s.%(ext)s",
+            "--print",
+            "after_move:VAYULYN_FINAL:%(filepath)s",
+        ]);
+
+        if let Some(ffmpeg) = resolve_tool_binary("ffmpeg", local_bin_dir.as_deref()) {
+            if let Some(parent) = ffmpeg.parent() {
+                if !parent.as_os_str().is_empty() {
+                    cmd.arg("--ffmpeg-location").arg(parent);
+                }
+            }
+        }
+
+        if audio_only {
+            cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]);
+        } else if let Some(spec) = format_spec.filter(|s| !s.trim().is_empty()) {
+            cmd.args(["-f", &spec]);
+        } else {
+            cmd.args(["-f", "bestvideo+bestaudio/best"]);
+        }
+
+        cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| VayulynError::Io(io::Error::other("failed to capture yt-dlp stdout")))?;
+
+        let mut final_path: Option<PathBuf> = None;
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            if let Some(fp) = line.trim().strip_prefix("VAYULYN_FINAL:") {
+                final_path = Some(PathBuf::from(fp.trim()));
+            } else if let Some(prog) = parse_ytdlp_progress_line(&line) {
+                if let Some(ref dest) = prog.destination {
+                    final_path = Some(dest.clone());
+                }
+                on_progress(prog);
+            }
+        }
+
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(VayulynError::Io(io::Error::other(format!(
+                "yt-dlp download failed: {stderr}"
+            ))));
+        }
+
+        Ok(final_path.unwrap_or(save_dir))
+    })
+    .await
+    .map_err(|e| VayulynError::Io(io::Error::other(e)))?
+}
+
 /// Downloads a video or audio track via `yt-dlp` (using `FFmpeg` automatically if available).
 pub async fn download_ytdlp_media(
     url: String,
@@ -525,5 +719,15 @@ mod tests {
         assert!(!dir.parent().unwrap_or(&dir).join("escape.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_ytdlp_streaming_progress_lines() {
+        let line = "[download]  42.5% of   50.00MiB at    5.00MiB/s ETA 00:06";
+        let p = parse_ytdlp_progress_line(line).expect("should parse progress");
+        assert!((p.percent - 42.5).abs() < 0.01);
+        assert_eq!(p.total_bytes, Some(50 * 1024 * 1024));
+        assert_eq!(p.speed_bps, 5 * 1024 * 1024);
+        assert_eq!(p.eta_secs, Some(6));
     }
 }

@@ -1,14 +1,15 @@
-// Vayulyn MV3 Background Service Worker
-// Features:
-// 1. Context-Aware Download Interception (skips tiny assets & OS/browser auto-updaters).
-// 2. Full Session Cookie + Referer + User-Agent bridging to Vayulyn Desktop.
-// 3. Real-time HLS (.m3u8) and DASH (.mpd) media stream sniffer per tab.
-// 4. Right-click "Download with Vayulyn" context menu.
+// Vayulyn MV3 Background Service Worker (v0.6.0)
+// Fixes & Upgrades:
+// 1. Uses `chrome.downloads.onDeterminingFilename` so redirected URLs, filenames,
+//    MIME types, and token-based links (GitHub, Drive, MediaFire, CDNs) are always captured.
+// 2. Supports BOTH IDM-style Confirmation Dialog (default) and AB DM-style Silent Mode.
+// 3. Full Session Cookie + Referer + User-Agent bridging + Chrome Notifications feedback.
+// 4. Sniffs HLS (.m3u8), DASH (.mpd), and direct video streams + 1,000+ sites via yt-dlp.
+// 5. Right-click "Download Selected Links (Batch)" and "Grab Page Video".
 
 const COMPANION_BASE = "http://127.0.0.1:47892";
 const NATIVE_HOST_NAME = "io.github.dealnu.vayulyn";
 
-// Modern exclusion patterns (OS/browser updaters, DRM CDM, tiny web notification audio)
 const EXCLUDED_HOST_PATTERNS = [
   /\.download\.windowsupdate\.com$/i,
   /\.gvt1\.com$/i,
@@ -16,48 +17,120 @@ const EXCLUDED_HOST_PATTERNS = [
   /^web\.whatsapp\.com$/i,
 ];
 
-const INTERCEPT_EXTENSIONS = new Set([
-  "zip", "rar", "7z", "tar", "gz", "xz", "zst",
-  "exe", "msi", "apk", "iso", "img", "dmg", "deb", "rpm", "appimage",
-  "mp4", "mkv", "webm", "mov", "avi", "mp3", "flac", "wav",
-  "pdf", "epub", "bin",
-]);
+const EXCLUDED_EXTENSIONS = new Set(["html", "htm", "mhtml", "xhtml", "crx", "xpi"]);
 
-// Per-tab sniffed HLS/DASH media streams: tabId -> Array<{ url, kind, seenAt }>
+const VIDEO_SITE_PATTERN =
+  /(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|vimeo\.com|twitch\.tv|x\.com|twitter\.com|facebook\.com|fb\.watch|dailymotion\.com|bilibili\.com|reddit\.com)/i;
+
+// Per-tab sniffed streams: tabId -> Array<{ url, kind, seenAt }>
 const tabMediaMap = new Map();
+// Prevent double-handling same download ID
+const handledDownloadIds = new Set();
+
+function setupContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: "vayulyn-download-link",
+      title: "Download with Vayulyn",
+      contexts: ["link", "video", "audio", "image"],
+    });
+    chrome.contextMenus.create({
+      id: "vayulyn-download-selection",
+      title: "Download Selected Links with Vayulyn (Batch)",
+      contexts: ["selection"],
+    });
+    chrome.contextMenus.create({
+      id: "vayulyn-grab-page-video",
+      title: "Grab Video on This Page with Vayulyn",
+      contexts: ["page", "video"],
+    });
+  });
+}
 
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.storage.local.set({ interceptEnabled: true, minSizeBytes: 512 * 1024 });
-  chrome.contextMenus.create({
-    id: "vayulyn-download-link",
-    title: "Download with Vayulyn",
-    contexts: ["link", "video", "audio", "image"],
-  });
+  chrome.storage.local.get(
+    {
+      interceptEnabled: true,
+      silentMode: false,
+      floatingBtnEnabled: true,
+      minSizeBytes: 50 * 1024,
+    },
+    (existing) => {
+      chrome.storage.local.set(existing);
+    }
+  );
+  setupContextMenus();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupContextMenus();
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId !== "vayulyn-download-link") return;
-  const targetUrl = info.linkUrl || info.srcUrl;
-  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
-  await dispatchToVayulyn(targetUrl, undefined, tab?.url);
+  if (info.menuItemId === "vayulyn-download-link") {
+    const targetUrl = info.linkUrl || info.srcUrl;
+    if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return;
+    const settings = await getSettings();
+    const ok = await dispatchIntercept({
+      url: targetUrl,
+      referrerPageUrl: tab?.url,
+      silent: settings.silentMode,
+    });
+    notifyBrowser(
+      ok ? "Sent to Vayulyn" : "Vayulyn Desktop Offline",
+      ok ? targetUrl : "Start Vayulyn Desktop to capture downloads."
+    );
+    return;
+  }
+
+  if (info.menuItemId === "vayulyn-download-selection") {
+    const text = info.selectionText || "";
+    if (!text.trim()) return;
+    const ok = await postCompanion("/api/v1/batch", { raw_text: text });
+    notifyBrowser(
+      ok ? "Opened in Vayulyn Batch LinkGrabber" : "Vayulyn Desktop Offline",
+      ok ? "Review and queue your selected links in Vayulyn." : "Start Vayulyn Desktop first."
+    );
+    return;
+  }
+
+  if (info.menuItemId === "vayulyn-grab-page-video") {
+    const pageUrl = tab?.url || info.pageUrl;
+    if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) return;
+    const ok = await postCompanion("/api/v1/media", {
+      url: pageUrl,
+      referrer_page_url: pageUrl,
+      headers: await collectSessionHeaders(pageUrl, pageUrl),
+    });
+    notifyBrowser(
+      ok ? "Opening Video Grabber in Vayulyn" : "Vayulyn Desktop Offline",
+      ok ? "Fetching available qualities..." : "Start Vayulyn Desktop first."
+    );
+  }
 });
 
-// Sniff HLS (.m3u8) and DASH (.mpd) stream manifests
+// Sniff HLS (.m3u8), DASH (.mpd), and direct video streams per tab
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
     const url = details.url;
-    const isHls = /\.m3u8(\?|$)/i.test(url);
-    const isDash = /\.mpd(\?|$)/i.test(url);
-    if (!isHls && !isDash) return;
+    if (!/^https?:\/\//i.test(url)) return;
+
+    let kind = null;
+    if (/\.m3u8(\?|$)/i.test(url)) kind = "HLS";
+    else if (/\.mpd(\?|$)/i.test(url)) kind = "DASH";
+    else if (
+      (details.type === "media" || /\.(mp4|webm|mkv)(\?|$)/i.test(url)) &&
+      !/googlevideo\.com\/videoplayback/i.test(url)
+    ) {
+      kind = "VIDEO";
+    }
+
+    if (!kind) return;
 
     const list = tabMediaMap.get(details.tabId) || [];
     if (!list.some((item) => item.url === url)) {
-      list.unshift({
-        url,
-        kind: isHls ? "HLS" : "DASH",
-        seenAt: Date.now(),
-      });
+      list.unshift({ url, kind, seenAt: Date.now() });
       tabMediaMap.set(details.tabId, list.slice(0, 15));
       chrome.action.setBadgeText({
         tabId: details.tabId,
@@ -83,44 +156,78 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-// Context-Aware Download Interception
-chrome.downloads.onCreated.addListener(async (item) => {
+// Primary Download Interception via onDeterminingFilename (has finalUrl, filename, mime & fileSize!)
+chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   const url = item.finalUrl || item.url;
-  if (!url || !/^https?:\/\//i.test(url)) return;
-
-  const settings = await chrome.storage.local.get({
-    interceptEnabled: true,
-    minSizeBytes: 512 * 1024,
-  });
-  if (!settings.interceptEnabled) return;
-
-  if (shouldExclude(url, item.totalBytes, settings.minSizeBytes)) return;
-
-  const healthy = await isCompanionOnline();
-  if (!healthy) return;
-
-  const ok = await dispatchToVayulyn(url, item.filename || undefined, item.referrer || undefined);
-  if (ok) {
-    try {
-      await chrome.downloads.cancel(item.id);
-      await chrome.downloads.erase({ id: item.id });
-    } catch {
-      // Ignore race if browser already finished tiny redirect
-    }
+  if (!url || !/^https?:\/\//i.test(url) || handledDownloadIds.has(item.id)) {
+    suggest();
+    return;
   }
+
+  handledDownloadIds.add(item.id);
+  setTimeout(() => handledDownloadIds.delete(item.id), 30_000);
+
+  (async () => {
+    try {
+      const settings = await getSettings();
+      if (!settings.interceptEnabled) {
+        suggest();
+        return;
+      }
+
+      if (shouldExcludeDownload(url, item.filename, item.fileSize, settings.minSizeBytes)) {
+        suggest();
+        return;
+      }
+
+      const health = await checkCompanionHealth();
+      if (!health.online) {
+        suggest();
+        return;
+      }
+
+      const ok = await dispatchIntercept({
+        url,
+        filename: item.filename || undefined,
+        referrerPageUrl: item.referrer || undefined,
+        silent: settings.silentMode,
+      });
+
+      if (ok) {
+        try {
+          await chrome.downloads.cancel(item.id);
+          await chrome.downloads.erase({ id: item.id });
+        } catch {
+          // Ignore if already canceled
+        }
+        notifyBrowser(
+          settings.silentMode ? "Downloading in Vayulyn" : "Confirm Download in Vayulyn",
+          item.filename || url
+        );
+      } else {
+        suggest();
+      }
+    } catch {
+      suggest();
+    }
+  })();
+
+  // Return true to indicate we will handle `suggest` asynchronously.
+  return true;
 });
 
-function shouldExclude(rawUrl, totalBytes, minSizeBytes) {
+function shouldExcludeDownload(rawUrl, filename, fileSize, minSizeBytes) {
   try {
     const parsed = new URL(rawUrl);
     if (EXCLUDED_HOST_PATTERNS.some((re) => re.test(parsed.hostname))) {
       return true;
     }
-    if (typeof totalBytes === "number" && totalBytes > 0 && totalBytes < minSizeBytes) {
+    if (typeof fileSize === "number" && fileSize > 0 && fileSize < minSizeBytes) {
       return true;
     }
-    const ext = parsed.pathname.split(".").pop()?.toLowerCase() || "";
-    if (totalBytes === -1 && ext && !INTERCEPT_EXTENSIONS.has(ext)) {
+    const nameToCheck = (filename || parsed.pathname || "").toLowerCase();
+    const ext = nameToCheck.includes(".") ? nameToCheck.split(".").pop() : "";
+    if (ext && EXCLUDED_EXTENSIONS.has(ext)) {
       return true;
     }
   } catch {
@@ -129,11 +236,20 @@ function shouldExclude(rawUrl, totalBytes, minSizeBytes) {
   return false;
 }
 
+async function getSettings() {
+  return chrome.storage.local.get({
+    interceptEnabled: true,
+    silentMode: false,
+    floatingBtnEnabled: true,
+    minSizeBytes: 50 * 1024,
+  });
+}
+
 async function collectSessionHeaders(targetUrl, referrerUrl) {
   const headers = {
     "User-Agent": navigator.userAgent,
   };
-  if (referrerUrl) {
+  if (referrerUrl && /^https?:\/\//i.test(referrerUrl)) {
     headers["Referer"] = referrerUrl;
   }
   try {
@@ -142,16 +258,32 @@ async function collectSessionHeaders(targetUrl, referrerUrl) {
       headers["Cookie"] = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     }
   } catch {
-    // Proceed without cookies if restricted
+    // Proceed without cookies if browser restricts them
   }
   return headers;
 }
 
-async function isCompanionOnline() {
+async function checkCompanionHealth() {
   try {
     const res = await fetch(`${COMPANION_BASE}/api/v1/health`, {
       method: "GET",
-      signal: AbortSignal.timeout(800),
+      signal: AbortSignal.timeout(1000),
+    });
+    if (!res.ok) return { online: false, version: null };
+    const data = await res.json();
+    return { online: true, version: data.version || "0.6.0" };
+  } catch {
+    return { online: false, version: null };
+  }
+}
+
+async function postCompanion(path, bodyObj) {
+  try {
+    const res = await fetch(`${COMPANION_BASE}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyObj),
+      signal: AbortSignal.timeout(4000),
     });
     return res.ok;
   } catch {
@@ -159,34 +291,26 @@ async function isCompanionOnline() {
   }
 }
 
-async function dispatchToVayulyn(url, filename, referrerPageUrl) {
+async function dispatchIntercept({ url, filename, referrerPageUrl, silent }) {
   const headers = await collectSessionHeaders(url, referrerPageUrl);
   const payload = {
     url,
     filename,
     referrer_page_url: referrerPageUrl,
     headers,
+    silent: Boolean(silent),
   };
 
-  try {
-    const res = await fetch(`${COMPANION_BASE}/api/v1/enqueue`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) return true;
-  } catch {
-    // Fallback to stdio Native Messaging Host if configured
-  }
+  const ok = await postCompanion("/api/v1/intercept", payload);
+  if (ok) return true;
 
+  // Fallback to stdio Native Messaging Host if registered
   return new Promise((resolve) => {
     try {
       chrome.runtime.sendNativeMessage(
         NATIVE_HOST_NAME,
         { action: "enqueue", ...payload },
-        (resp) => {
-          resolve(Boolean(resp && resp.ok));
-        }
+        (resp) => resolve(Boolean(resp && resp.ok))
       );
     } catch {
       resolve(false);
@@ -194,64 +318,94 @@ async function dispatchToVayulyn(url, filename, referrerPageUrl) {
   });
 }
 
-// Popup message bridge
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+function notifyBrowser(title, message) {
+  try {
+    chrome.notifications.create({
+      type: "basic",
+      iconUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      title,
+      message: String(message || "").slice(0, 140),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+// Message handler for Popup & Content Script
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "GET_STATE") {
     Promise.all([
-      isCompanionOnline(),
-      chrome.storage.local.get({ interceptEnabled: true }),
+      checkCompanionHealth(),
+      getSettings(),
       chrome.tabs.query({ active: true, currentWindow: true }),
-    ]).then(([online, storage, tabs]) => {
+    ]).then(([health, settings, tabs]) => {
       const tabId = tabs[0]?.id;
+      const tabUrl = tabs[0]?.url || "";
       const media = tabId !== undefined ? tabMediaMap.get(tabId) || [] : [];
       sendResponse({
-        online,
-        interceptEnabled: storage.interceptEnabled,
-        tabUrl: tabs[0]?.url || "",
+        online: health.online,
+        version: health.version,
+        interceptEnabled: settings.interceptEnabled,
+        silentMode: settings.silentMode,
+        floatingBtnEnabled: settings.floatingBtnEnabled,
+        tabUrl,
         media,
       });
     });
     return true;
   }
 
-  if (msg.type === "SET_INTERCEPT") {
-    chrome.storage.local.set({ interceptEnabled: Boolean(msg.enabled) }).then(() => {
+  if (msg.type === "UPDATE_SETTINGS") {
+    chrome.storage.local.set(msg.patch || {}).then(() => {
       sendResponse({ ok: true });
     });
     return true;
   }
 
   if (msg.type === "SEND_URL") {
-    dispatchToVayulyn(msg.url, undefined, msg.referrer).then((ok) => {
+    getSettings().then(async (settings) => {
+      const ok = await dispatchIntercept({
+        url: msg.url,
+        referrerPageUrl: msg.referrer,
+        silent: settings.silentMode,
+      });
       sendResponse({ ok });
     });
     return true;
   }
 
   if (msg.type === "GRAB_PAGE_VIDEO") {
-    const tabId = _sender.tab?.id;
+    const tabId = sender.tab?.id;
+    const pageUrl = msg.pageUrl || sender.tab?.url || "";
     const sniffed = tabId !== undefined ? tabMediaMap.get(tabId) || [] : [];
-    const targetUrl = sniffed[0]?.url || msg.videoSrc || msg.pageUrl;
-    const isDirectOrStream = Boolean(sniffed[0]?.url || msg.videoSrc);
 
-    const endpoint = isDirectOrStream ? "/api/v1/enqueue" : "/api/v1/media";
-    collectSessionHeaders(targetUrl, msg.pageUrl).then(async (headers) => {
-      try {
-        const res = await fetch(`${COMPANION_BASE}${endpoint}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            url: targetUrl,
-            referrer_page_url: msg.pageUrl,
-            headers,
-          }),
+    // On major video platforms (YouTube, TikTok, Vimeo, IG, X, etc.), ALWAYS route
+    // the page URL to Vayulyn's yt-dlp Video Grabber so full 1080p/4K/MP3 qualities work!
+    const useYtdlpMedia =
+      VIDEO_SITE_PATTERN.test(pageUrl) ||
+      (!sniffed[0]?.url && !msg.videoSrc);
+
+    (async () => {
+      if (useYtdlpMedia) {
+        const headers = await collectSessionHeaders(pageUrl, pageUrl);
+        const ok = await postCompanion("/api/v1/media", {
+          url: pageUrl,
+          referrer_page_url: pageUrl,
+          headers,
         });
-        sendResponse({ ok: res.ok });
-      } catch {
-        sendResponse({ ok: false });
+        sendResponse({ ok, mode: "media" });
+      } else {
+        const targetUrl = sniffed[0]?.url || msg.videoSrc;
+        const ok = await dispatchIntercept({
+          url: targetUrl,
+          referrerPageUrl: pageUrl,
+          silent: false,
+        });
+        sendResponse({ ok, mode: "stream" });
       }
-    });
+    })();
     return true;
   }
+
   return false;
 });

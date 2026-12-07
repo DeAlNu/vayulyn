@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-07
+
+### Fixed & Improved (Seamless Browser Integration & Live Video Queue)
+- **Reliable Browser Interception (`onDeterminingFilename`):** Captures all real downloads including token-based URLs without path extensions (GitHub Releases, Google Drive, MediaFire, CDNs), with full Cookie/Referer/User-Agent bridging, Chrome Notifications, and graceful fallback when Desktop is offline.
+- **IDM-Style Confirmation Dialog + AB DM-Style Silent Mode:** `/api/v1/intercept` brings Vayulyn Desktop above the browser and opens an auto-probing confirmation modal by default, or downloads silently in the background when Silent Mode is enabled in the extension popup.
+- **Fixed Floating Video Button on YouTube / TikTok / Modern Players:** Replaced `target.closest("video")` with bounding-box coordinate hit-testing + play detection so the floating **"Download with Vayulyn"** overlay works reliably even above transparent player `<div>` overlays.
+- **Live Streaming Progress for `yt-dlp` Video Downloads:** `download_ytdlp_media_streaming` parses real-time percent, speed, and ETA into Vayulyn's main download list (with Open File / Show in Folder) instead of blocking the modal.
+- **Right-Click "Download Selected Links (Batch)" & "Grab Page Video":** Added batch link selection forwarding (`/api/v1/batch`) and 1-click page video grabbing in the MV3 extension popup and context menu.
+- **3-Stage Resilient HTTP Prober:** Added plain `GET` header-only fallback when eccentric servers reject both `HEAD` and `Range: bytes=0-0`.
+
 ## [0.5.0] - 2026-12-07
 
 ### Performance & Reliability (Heavy-Duty Overhaul)

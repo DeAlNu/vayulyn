@@ -19,12 +19,13 @@ use vayulyn_core::{
     dash::download_dash_stream,
     hls::download_hls_stream,
     hooks::{
-        auto_sort_file, cancel_system_shutdown, detect_sidecars, download_ytdlp_media,
+        auto_sort_file, cancel_system_shutdown, detect_sidecars, download_ytdlp_media_streaming,
         extract_zip_safe, probe_ytdlp_media, remux_ts_to_mp4_if_available,
         schedule_system_shutdown, MediaExtractInfo, SidecarStatus,
     },
-    DownloadEngine, DownloadEvent, DownloadRecord, DownloadRequest, DownloadStatus, EngineConfig,
-    ExpectedChecksum, ProbeMetadata, Segment,
+    sanitizer::sanitize_filename,
+    DownloadEngine, DownloadEvent, DownloadProgress, DownloadRecord, DownloadRequest,
+    DownloadStatus, EngineConfig, ExpectedChecksum, ProbeMetadata, Segment,
 };
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -368,9 +369,11 @@ async fn probe_media_ytdlp(
 }
 
 #[tauri::command]
-async fn download_media_ytdlp(
+fn download_media_ytdlp(
+    app: AppHandle,
     state: State<'_, AppState>,
     url: String,
+    title: Option<String>,
     format_spec: Option<String>,
     audio_only: bool,
     save_dir: Option<String>,
@@ -378,15 +381,120 @@ async fn download_media_ytdlp(
     let dir = save_dir
         .map(PathBuf::from)
         .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
-    download_ytdlp_media(
-        url,
-        format_spec,
-        audio_only,
-        dir,
-        Some(state.local_bin_dir.clone()),
-    )
-    .await
-    .map_err(|e| e.to_string())
+    let local_bin = state.local_bin_dir.clone();
+
+    let dl_id = format!(
+        "media-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    );
+    let display_ext = if audio_only { "mp3" } else { "mp4" };
+    let safe_title = sanitize_filename(
+        &title
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("video.{display_ext}")),
+    );
+    let now = chrono::Utc::now();
+    let initial_path = dir.join(&safe_title);
+
+    let initial_rec = DownloadRecord {
+        id: dl_id.clone(),
+        url: url.clone(),
+        final_url: url.clone(),
+        referrer_page_url: Some(url.clone()),
+        save_dir: dir.clone(),
+        filename: safe_title,
+        part_path: initial_path.clone(),
+        final_path: initial_path,
+        total_size: None,
+        downloaded_bytes: 0,
+        supports_range: true,
+        etag: None,
+        last_modified: None,
+        content_type: Some(if audio_only {
+            "audio/mpeg".to_string()
+        } else {
+            "video/mp4".to_string()
+        }),
+        status: DownloadStatus::Downloading,
+        error_message: None,
+        headers: BTreeMap::new(),
+        max_connections: 1,
+        speed_limit_bps: None,
+        expected_checksum: None,
+        verified_checksum: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let _ = app.emit(
+        "vayulyn://event",
+        DownloadEvent::Added {
+            record: Box::new(initial_rec),
+        },
+    );
+
+    let emit_id = dl_id.clone();
+    tauri::async_runtime::spawn(async move {
+        let app_prog = app.clone();
+        let prog_id = emit_id.clone();
+        let result = download_ytdlp_media_streaming(
+            url,
+            format_spec,
+            audio_only,
+            dir,
+            Some(local_bin),
+            move |p| {
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss
+                )]
+                let downloaded = p
+                    .total_bytes
+                    .map_or(0, |t| ((t as f64) * (p.percent / 100.0)) as u64);
+                let _ = app_prog.emit(
+                    "vayulyn://event",
+                    DownloadEvent::Progress(DownloadProgress {
+                        download_id: prog_id.clone(),
+                        downloaded_bytes: downloaded,
+                        total_size: p.total_bytes,
+                        speed_bps: p.speed_bps,
+                        eta_secs: p.eta_secs,
+                        active_connections: 1,
+                        segments: Vec::new(),
+                    }),
+                );
+            },
+        )
+        .await;
+
+        match result {
+            Ok(final_path) => {
+                let _ = app.emit(
+                    "vayulyn://event",
+                    DownloadEvent::Completed {
+                        download_id: emit_id,
+                        final_path,
+                        verified_checksum: None,
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = app.emit(
+                    "vayulyn://event",
+                    DownloadEvent::StateChanged {
+                        download_id: emit_id,
+                        status: DownloadStatus::Failed,
+                        error_message: Some(err.to_string()),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(dl_id)
 }
 
 #[tauri::command]

@@ -2,7 +2,7 @@
 
 [package]
 name = "vayulyn-desktop"
-version = "0.5.0"
+version = "0.6.0"
 description = "Vayulyn — Next-generation, memory-safe, cross-platform download manager"
 authors = ["DeAlNu <129713355+DeAlNu@users.noreply.github.com>"]
 license = "MIT"
@@ -17,6 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+chrono = "0.4"
 dirs = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
 serde = { version = "1", features = ["derive"] }

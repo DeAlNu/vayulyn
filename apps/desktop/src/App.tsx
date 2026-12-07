@@ -81,6 +81,12 @@ export default function App() {
   const [showAdd, setShowAdd] = useState(false);
   const [addInitialTab, setAddInitialTab] = useState<"direct" | "media" | "batch">("direct");
   const [addInitialUrl, setAddInitialUrl] = useState("");
+  const [addInitialFilename, setAddInitialFilename] = useState("");
+  const [addInitialReferrer, setAddInitialReferrer] = useState("");
+  const [addInitialHeaders, setAddInitialHeaders] = useState<Record<string, string> | undefined>(undefined);
+  const [addInitialBatchText, setAddInitialBatchText] = useState("");
+  const [addAutoProbe, setAddAutoProbe] = useState(false);
+  const [addModalKey, setAddModalKey] = useState(0);
   const [showSettings, setShowSettings] = useState(false);
   const [refreshTarget, setRefreshTarget] = useState<DownloadRecord | null>(
     null
@@ -136,6 +142,9 @@ export default function App() {
 
     let unlistenEvents: (() => void) | undefined;
     let unlistenMedia: (() => void) | undefined;
+    let unlistenIntercept: (() => void) | undefined;
+    let unlistenBatch: (() => void) | undefined;
+    let unlistenToast: (() => void) | undefined;
 
     void api
       .onEvent((evt: DownloadEvent) => {
@@ -208,16 +217,68 @@ export default function App() {
         if (!mounted) return;
         setAddInitialTab("media");
         setAddInitialUrl(mediaUrl);
+        setAddInitialFilename("");
+        setAddInitialReferrer("");
+        setAddInitialHeaders(undefined);
+        setAddInitialBatchText("");
+        setAddAutoProbe(true);
+        setAddModalKey((k) => k + 1);
         setShowAdd(true);
       })
       .then((fn) => {
         unlistenMedia = fn;
       });
 
+    void api
+      .onInterceptDownload((payload) => {
+        if (!mounted) return;
+        setAddInitialTab("direct");
+        setAddInitialUrl(payload.url);
+        setAddInitialFilename(payload.filename ?? "");
+        setAddInitialReferrer(payload.referrer_page_url ?? "");
+        setAddInitialHeaders(payload.headers);
+        setAddInitialBatchText("");
+        setAddAutoProbe(true);
+        setAddModalKey((k) => k + 1);
+        setShowAdd(true);
+      })
+      .then((fn) => {
+        unlistenIntercept = fn;
+      });
+
+    void api
+      .onBatchGrab((rawText: string) => {
+        if (!mounted) return;
+        setAddInitialTab("batch");
+        setAddInitialUrl("");
+        setAddInitialFilename("");
+        setAddInitialReferrer("");
+        setAddInitialHeaders(undefined);
+        setAddInitialBatchText(rawText);
+        setAddAutoProbe(true);
+        setAddModalKey((k) => k + 1);
+        setShowAdd(true);
+      })
+      .then((fn) => {
+        unlistenBatch = fn;
+      });
+
+    void api
+      .onToast((msg: string) => {
+        if (!mounted) return;
+        notify(msg);
+      })
+      .then((fn) => {
+        unlistenToast = fn;
+      });
+
     return () => {
       mounted = false;
       if (unlistenEvents) unlistenEvents();
       if (unlistenMedia) unlistenMedia();
+      if (unlistenIntercept) unlistenIntercept();
+      if (unlistenBatch) unlistenBatch();
+      if (unlistenToast) unlistenToast();
     };
   }, []);
 
@@ -242,8 +303,13 @@ export default function App() {
       if (urls.length > 1) {
         setAddInitialTab("batch");
         setAddInitialUrl("");
+        setAddInitialFilename("");
+        setAddInitialReferrer("");
+        setAddInitialHeaders(undefined);
+        setAddInitialBatchText(text);
+        setAddAutoProbe(true);
+        setAddModalKey((k) => k + 1);
         setShowAdd(true);
-        notify(`Detected ${urls.length} links — paste them into Batch LinkGrabber!`);
         return;
       }
       const single = urls[0];
@@ -252,6 +318,12 @@ export default function App() {
       );
       setAddInitialTab(isVideoSite ? "media" : "direct");
       setAddInitialUrl(single);
+      setAddInitialFilename("");
+      setAddInitialReferrer("");
+      setAddInitialHeaders(undefined);
+      setAddInitialBatchText("");
+      setAddAutoProbe(true);
+      setAddModalKey((k) => k + 1);
       setShowAdd(true);
     } catch {
       setAddInitialTab("direct");
@@ -807,11 +879,17 @@ export default function App() {
 
       {showAdd && (
         <AddDownloadModal
+          key={addModalKey}
           locale={locale}
           defaultDir={engineInfo?.default_download_dir ?? ""}
           defaultConnections={engineInfo?.default_max_connections ?? 8}
           initialTab={addInitialTab}
           initialUrl={addInitialUrl}
+          initialFilename={addInitialFilename}
+          initialReferrer={addInitialReferrer}
+          initialHeaders={addInitialHeaders}
+          initialBatchText={addInitialBatchText}
+          autoProbe={addAutoProbe}
           onClose={() => setShowAdd(false)}
           onSubmit={handleAdd}
           onNotify={notify}

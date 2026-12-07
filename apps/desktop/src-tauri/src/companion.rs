@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -12,13 +12,31 @@ use vayulyn_core::{DownloadEngine, DownloadRequest};
 pub const COMPANION_PORT: u16 = 47_892;
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 
-#[derive(Debug, Deserialize)]
-struct EnqueuePayload {
-    url: String,
-    filename: Option<String>,
-    referrer_page_url: Option<String>,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterceptPayload {
+    pub url: String,
+    pub filename: Option<String>,
+    pub referrer_page_url: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub silent: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchPayload {
+    raw_text: String,
+}
+
+fn bring_window_to_front(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        // Brief always-on-top pulse reliably brings the confirmation dialog above Chrome/Edge on Windows.
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_focus();
+        let _ = win.set_always_on_top(false);
+    }
 }
 
 /// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body), preventing
@@ -107,17 +125,14 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                 }
 
                 if method == "POST" && path == "/api/v1/media" {
-                    match serde_json::from_str::<EnqueuePayload>(body_str.trim()) {
+                    match serde_json::from_str::<InterceptPayload>(body_str.trim()) {
                         Ok(payload) => {
+                            bring_window_to_front(&app);
                             let _ = app.emit("vayulyn://media-grab", &payload.url);
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                            }
                             write_json(
                                 &mut socket,
                                 200,
-                                r#"{"ok":true,"message":"opened in Vayulyn media grabber"}"#,
+                                r#"{"ok":true,"message":"opened in Vayulyn video grabber"}"#,
                             )
                             .await;
                         }
@@ -133,15 +148,54 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                     return;
                 }
 
-                if method == "POST" && path == "/api/v1/enqueue" {
-                    match serde_json::from_str::<EnqueuePayload>(body_str.trim()) {
+                if method == "POST" && path == "/api/v1/batch" {
+                    match serde_json::from_str::<BatchPayload>(body_str.trim()) {
                         Ok(payload) => {
+                            bring_window_to_front(&app);
+                            let _ = app.emit("vayulyn://batch-grab", &payload.raw_text);
+                            write_json(
+                                &mut socket,
+                                200,
+                                r#"{"ok":true,"message":"opened in Vayulyn batch link grabber"}"#,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let out = serde_json::json!({
+                                "ok": false,
+                                "error": format!("invalid JSON payload: {err}"),
+                            })
+                            .to_string();
+                            write_json(&mut socket, 400, &out).await;
+                        }
+                    }
+                    return;
+                }
+
+                if method == "POST" && (path == "/api/v1/intercept" || path == "/api/v1/enqueue") {
+                    match serde_json::from_str::<InterceptPayload>(body_str.trim()) {
+                        Ok(payload) => {
+                            // Default IDM-style behavior: surface Vayulyn confirmation dialog with
+                            // URL, filename, cookies, and auto-probe unless Silent Mode is enabled.
+                            if !payload.silent && path == "/api/v1/intercept" {
+                                bring_window_to_front(&app);
+                                let _ = app.emit("vayulyn://intercept-download", &payload);
+                                write_json(
+                                    &mut socket,
+                                    200,
+                                    r#"{"ok":true,"mode":"confirm","message":"confirmation dialog opened"}"#,
+                                )
+                                .await;
+                                return;
+                            }
+
+                            // Silent mode (AB Download Manager-style): queue & start immediately.
                             let req = DownloadRequest {
-                                url: payload.url,
+                                url: payload.url.clone(),
                                 save_dir: None,
-                                filename: payload.filename,
-                                referrer_page_url: payload.referrer_page_url,
-                                headers: payload.headers,
+                                filename: payload.filename.clone(),
+                                referrer_page_url: payload.referrer_page_url.clone(),
+                                headers: payload.headers.clone(),
                                 max_connections: None,
                                 speed_limit_bps: None,
                                 expected_checksum: None,
@@ -149,6 +203,10 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                             match eng.add_download(req).await {
                                 Ok(rec) => {
                                     let _ = eng.start_background(&rec.id);
+                                    let _ = app.emit(
+                                        "vayulyn://toast",
+                                        format!("Started download: {}", rec.filename),
+                                    );
                                     let out = serde_json::json!({
                                         "ok": true,
                                         "download_id": rec.id,
@@ -158,12 +216,20 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                                     write_json(&mut socket, 200, &out).await;
                                 }
                                 Err(err) => {
+                                    // If silent probe fails, fall back gracefully to the confirmation modal!
+                                    bring_window_to_front(&app);
+                                    let _ = app.emit("vayulyn://intercept-download", &payload);
+                                    let _ = app.emit(
+                                        "vayulyn://toast",
+                                        format!("Review link in dialog ({err})"),
+                                    );
                                     let out = serde_json::json!({
-                                        "ok": false,
-                                        "error": err.to_string(),
+                                        "ok": true,
+                                        "mode":"fallback_confirm",
+                                        "warning": err.to_string(),
                                     })
                                     .to_string();
-                                    write_json(&mut socket, 400, &out).await;
+                                    write_json(&mut socket, 200, &out).await;
                                 }
                             }
                         }

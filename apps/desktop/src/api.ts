@@ -70,12 +70,14 @@ export const api = {
     invoke<MediaExtractInfo>("probe_media_ytdlp", { url }),
   downloadMediaYtdlp: (
     url: string,
+    title: string | null,
     formatSpec: string | null,
     audioOnly: boolean,
     saveDir: string | undefined
   ) =>
     invoke<string>("download_media_ytdlp", {
       url,
+      title,
       formatSpec,
       audioOnly,
       saveDir,
@@ -89,6 +91,28 @@ export const api = {
     listen<DownloadEvent>("vayulyn://event", (evt) => handler(evt.payload)),
   onMediaGrab: (handler: (url: string) => void): Promise<UnlistenFn> =>
     listen<string>("vayulyn://media-grab", (evt) => handler(evt.payload)),
+  onInterceptDownload: (
+    handler: (payload: {
+      url: string;
+      filename?: string | null;
+      referrer_page_url?: string | null;
+      headers?: Record<string, string>;
+    }) => void
+  ): Promise<UnlistenFn> =>
+    listen("vayulyn://intercept-download", (evt) =>
+      handler(
+        evt.payload as {
+          url: string;
+          filename?: string | null;
+          referrer_page_url?: string | null;
+          headers?: Record<string, string>;
+        }
+      )
+    ),
+  onBatchGrab: (handler: (rawText: string) => void): Promise<UnlistenFn> =>
+    listen<string>("vayulyn://batch-grab", (evt) => handler(evt.payload)),
+  onToast: (handler: (msg: string) => void): Promise<UnlistenFn> =>
+    listen<string>("vayulyn://toast", (evt) => handler(evt.payload)),
 };
 
 export function formatBytes(bytes?: number | null): string {

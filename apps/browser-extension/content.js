@@ -1,26 +1,59 @@
-// Vayulyn IDM-Style Floating "Download this video" Overlay
-// Attaches a lightweight floating button near hovered <video> elements so users
-// can send detected HLS/DASH streams or media pages to Vayulyn Desktop in 1 click.
+// Vayulyn IDM-Style Floating "Download with Vayulyn" Video Overlay (v0.6.0)
+// Uses bounding-box coordinate hit-testing + play detection so it works reliably
+// on YouTube, TikTok, Vimeo, Instagram, X, and all players with overlay <div>s!
 
 (() => {
-  let activeBtn = null;
+  let wrap = null;
   let activeVideo = null;
   let hideTimer = null;
+  let dismissedForPage = false;
+  let enabled = true;
 
-  function ensureButton() {
-    if (activeBtn) return activeBtn;
+  try {
+    chrome.storage.local.get({ floatingBtnEnabled: true }, (res) => {
+      enabled = Boolean(res.floatingBtnEnabled);
+    });
+    chrome.storage.onChanged.addListener((changes) => {
+      if (changes.floatingBtnEnabled) {
+        enabled = Boolean(changes.floatingBtnEnabled.newValue);
+        if (!enabled && wrap) wrap.style.display = "none";
+      }
+    });
+  } catch {
+    // Extension context invalidated on reload
+  }
+
+  function ensureOverlay() {
+    if (wrap) return wrap;
+    const container = document.createElement("div");
+    container.className = "vayulyn-float-wrap";
+    container.style.display = "none";
+
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "vayulyn-float-btn";
-    btn.style.display = "none";
-    btn.innerHTML = '<span class="vayulyn-float-dot"></span><span class="vayulyn-float-label">Download with Vayulyn</span>';
+    btn.innerHTML =
+      '<span class="vayulyn-float-dot"></span><span class="vayulyn-float-label">Download with Vayulyn</span>';
 
-    btn.addEventListener("mouseenter", () => {
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "vayulyn-float-close";
+    closeBtn.title = "Hide on this page";
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissedForPage = true;
+      container.style.display = "none";
+    });
+
+    container.addEventListener("mouseenter", () => {
       if (hideTimer) clearTimeout(hideTimer);
     });
-    btn.addEventListener("mouseleave", () => {
+    container.addEventListener("mouseleave", () => {
       scheduleHide();
     });
+
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -32,67 +65,109 @@
           ? activeVideo.currentSrc
           : null;
 
-      if (label) label.textContent = "Sending...";
-      chrome.runtime.sendMessage(
-        {
-          type: "GRAB_PAGE_VIDEO",
-          videoSrc,
-          pageUrl: window.location.href,
-          title: document.title || "video",
-        },
-        (resp) => {
-          if (label) {
-            label.textContent =
-              resp && resp.ok ? "Sent to Vayulyn!" : "Open Vayulyn Desktop";
+      if (label) label.textContent = "Opening Vayulyn...";
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "GRAB_PAGE_VIDEO",
+            videoSrc,
+            pageUrl: window.location.href,
+            title: document.title || "video",
+          },
+          (resp) => {
+            if (label) {
+              label.textContent =
+                resp && resp.ok
+                  ? "Sent to Vayulyn!"
+                  : "Start Vayulyn Desktop";
+            }
+            setTimeout(() => {
+              if (label) label.textContent = "Download with Vayulyn";
+            }, 2400);
           }
-          setTimeout(() => {
-            if (label) label.textContent = "Download with Vayulyn";
-          }, 2200);
-        }
-      );
+        );
+      } catch {
+        if (label) label.textContent = "Reload Tab";
+      }
     });
 
-    document.documentElement.appendChild(btn);
-    activeBtn = btn;
-    return btn;
+    container.append(btn, closeBtn);
+    document.documentElement.appendChild(container);
+    wrap = container;
+    return container;
   }
 
-  function positionButton(video) {
+  function findVisibleVideos() {
+    const videos = Array.from(document.querySelectorAll("video"));
+    return videos.filter((v) => {
+      const r = v.getBoundingClientRect();
+      return (
+        r.width >= 200 &&
+        r.height >= 120 &&
+        r.bottom > 0 &&
+        r.top < window.innerHeight &&
+        r.right > 0 &&
+        r.left < window.innerWidth
+      );
+    });
+  }
+
+  function positionOverVideo(video) {
+    if (!enabled || dismissedForPage) return;
     const rect = video.getBoundingClientRect();
     if (rect.width < 200 || rect.height < 120) return;
-    const btn = ensureButton();
-    btn.style.top = `${Math.max(8, rect.top + 10)}px`;
-    btn.style.left = `${Math.max(8, Math.min(window.innerWidth - 190, rect.right - 185))}px`;
-    btn.style.display = "inline-flex";
+    const el = ensureOverlay();
+    const top = Math.max(10, Math.min(window.innerHeight - 44, rect.top + 12));
+    const left = Math.max(10, Math.min(window.innerWidth - 220, rect.right - 210));
+    el.style.top = `${top}px`;
+    el.style.left = `${left}px`;
+    el.style.display = "inline-flex";
   }
 
   function scheduleHide() {
     if (hideTimer) clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
-      if (activeBtn) activeBtn.style.display = "none";
-    }, 650);
+      if (wrap) wrap.style.display = "none";
+    }, 1800);
   }
 
+  // Coordinate-based hit testing bypasses transparent player overlay <div>s!
+  let lastMoveTs = 0;
   document.addEventListener(
-    "mouseover",
+    "mousemove",
     (e) => {
-      const target = e.target;
-      if (!(target instanceof Element)) return;
-      const video = target.closest("video");
-      if (video) {
-        if (hideTimer) clearTimeout(hideTimer);
-        activeVideo = video;
-        positionButton(video);
+      if (!enabled || dismissedForPage) return;
+      const now = Date.now();
+      if (now - lastMoveTs < 90) return;
+      lastMoveTs = now;
+
+      const x = e.clientX;
+      const y = e.clientY;
+      const videos = findVisibleVideos();
+      for (const v of videos) {
+        const r = v.getBoundingClientRect();
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+          if (hideTimer) clearTimeout(hideTimer);
+          activeVideo = v;
+          positionOverVideo(v);
+          return;
+        }
+      }
+      if (wrap && wrap.style.display !== "none" && !wrap.matches(":hover")) {
+        scheduleHide();
       }
     },
-    true
+    { passive: true }
   );
 
+  // Also auto-surface briefly when a video starts playing
   document.addEventListener(
-    "mouseout",
+    "play",
     (e) => {
-      const target = e.target;
-      if (target instanceof Element && target.closest("video")) {
+      if (!enabled || dismissedForPage) return;
+      if (e.target instanceof HTMLVideoElement) {
+        activeVideo = e.target;
+        positionOverVideo(e.target);
         scheduleHide();
       }
     },
@@ -102,8 +177,8 @@
   window.addEventListener(
     "scroll",
     () => {
-      if (activeVideo && activeBtn && activeBtn.style.display !== "none") {
-        positionButton(activeVideo);
+      if (activeVideo && wrap && wrap.style.display !== "none") {
+        positionOverVideo(activeVideo);
       }
     },
     { passive: true }

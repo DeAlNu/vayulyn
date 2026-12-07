@@ -1,27 +1,55 @@
-.vayulyn-float-btn {
+.vayulyn-float-wrap {
   position: fixed;
   z-index: 2147483647;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 11px;
+  gap: 2px;
+  padding: 3px;
   border-radius: 999px;
-  border: 1px solid rgba(56, 189, 248, 0.5);
+  border: 1px solid rgba(56, 189, 248, 0.55);
   background: rgba(2, 6, 23, 0.92);
-  color: #e0f2fe;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(8px);
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+.vayulyn-float-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #e0f2fe;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(6px);
-  transition: transform 0.15s ease, background 0.15s ease, opacity 0.15s ease;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
 .vayulyn-float-btn:hover {
-  transform: translateY(-1px);
   background: #0ea5e9;
   color: #020617;
+}
+
+.vayulyn-float-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.vayulyn-float-close:hover {
+  background: rgba(244, 63, 94, 0.25);
+  color: #fda4af;
 }
 
 .vayulyn-float-dot {

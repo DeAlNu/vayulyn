@@ -14,12 +14,35 @@
       <span id="status-pill" class="pill offline">Checking...</span>
     </header>
 
-    <section class="card row">
-      <span>Auto-Intercept Downloads</span>
-      <label class="switch">
-        <input type="checkbox" id="toggle-intercept" checked />
-        <span class="slider"></span>
-      </label>
+    <section class="card">
+      <div class="row" style="margin-bottom: 8px">
+        <span>Auto-Intercept Downloads</span>
+        <label class="switch">
+          <input type="checkbox" id="toggle-intercept" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row" style="margin-bottom: 8px">
+        <span>Silent Mode (No Confirm Popup)</span>
+        <label class="switch">
+          <input type="checkbox" id="toggle-silent" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="row">
+        <span>Floating Video Button</span>
+        <label class="switch">
+          <input type="checkbox" id="toggle-floating" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="label">Current Page Video (YouTube / 1,000+ Sites)</div>
+      <button id="grab-page-btn" class="btn-primary" style="width: 100%">
+        Grab Video on This Page
+      </button>
     </section>
 
     <section class="card">
@@ -32,9 +55,9 @@
     </section>
 
     <section class="card">
-      <div class="label">Detected Media Streams (HLS / DASH)</div>
+      <div class="label">Detected Media Streams (HLS / DASH / Video)</div>
       <div id="media-list" class="media-list">
-        <div class="empty">No HLS/DASH streams detected on this tab yet.</div>
+        <div class="empty">No streams detected on this tab yet.</div>
       </div>
     </section>
 

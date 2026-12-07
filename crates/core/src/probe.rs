@@ -135,7 +135,44 @@ pub async fn probe_url(
     }
 
     // Attempt 2: Partial GET `Range: bytes=0-0`.
-    probe_partial_get(client, parsed_url.as_str(), &headers).await
+    match probe_partial_get(client, parsed_url.as_str(), &headers).await {
+        Ok(meta) => Ok(meta),
+        Err(err @ VayulynError::LinkExpired { .. }) => Err(err),
+        Err(_) => {
+            // Attempt 3: Plain GET header-only fallback for eccentric servers that
+            // reject both HEAD (405/501) and Range headers (400/416).
+            probe_plain_get_headers(client, parsed_url.as_str(), &headers).await
+        }
+    }
+}
+
+async fn probe_plain_get_headers(
+    client: &Client,
+    url: &str,
+    headers: &HeaderMap,
+) -> Result<ProbeMetadata> {
+    let resp = client.get(url).headers(headers.clone()).send().await?;
+    let status = resp.status();
+
+    if status == StatusCode::UNAUTHORIZED
+        || status == StatusCode::FORBIDDEN
+        || status == StatusCode::GONE
+    {
+        return Err(VayulynError::LinkExpired {
+            status: status.as_u16(),
+            url: url.to_string(),
+        });
+    }
+
+    if !status.is_success() {
+        return Err(VayulynError::HttpStatus {
+            status: status.as_u16(),
+            url: url.to_string(),
+        });
+    }
+
+    // Response body is intentionally dropped immediately after inspecting headers.
+    Ok(extract_metadata_from_response(&resp, false))
 }
 
 async fn probe_partial_get(
