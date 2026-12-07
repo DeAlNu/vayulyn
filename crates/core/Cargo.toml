@@ -13,7 +13,9 @@ categories.workspace = true
 workspace = true
 
 [dependencies]
+aes.workspace = true
 blake3.workspace = true
+cbc.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 hex.workspace = true
@@ -27,3 +29,4 @@ tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip.workspace = true

@@ -5,8 +5,10 @@ import type {
   DownloadEvent,
   DownloadRecord,
   EngineInfo,
+  MediaExtractInfo,
   ProbeMetadata,
   Segment,
+  SidecarStatus,
 } from "./types";
 
 export const api = {
@@ -18,21 +20,73 @@ export const api = {
     invoke<ProbeMetadata>("probe_url", { url, headers }),
   addAndStartDownload: (payload: AddDownloadPayload) =>
     invoke<DownloadRecord>("add_and_start_download", { payload }),
+  expandBatchUrls: (rawText: string) =>
+    invoke<string[]>("expand_batch_urls", { rawText }),
+  addBatchDownloads: (
+    urls: string[],
+    saveDir: string | undefined,
+    maxConnections: number,
+    startImmediately: boolean
+  ) =>
+    invoke<DownloadRecord[]>("add_batch_downloads", {
+      urls,
+      saveDir,
+      maxConnections,
+      startImmediately,
+    }),
+  downloadStreamUrl: (
+    url: string,
+    saveDir: string | undefined,
+    filename: string | undefined,
+    headers: Record<string, string> = {}
+  ) =>
+    invoke<string>("download_stream_url", { url, saveDir, filename, headers }),
   pauseDownload: (downloadId: string) =>
     invoke<void>("pause_download", { downloadId }),
   resumeDownload: (downloadId: string) =>
     invoke<void>("resume_download", { downloadId }),
+  startAllQueued: () => invoke<number>("start_all_queued"),
   refreshDownloadLink: (downloadId: string, newUrl: string) =>
     invoke<void>("refresh_download_link", { downloadId, newUrl }),
   deleteDownload: (downloadId: string, deleteFiles: boolean) =>
     invoke<void>("delete_download", { downloadId, deleteFiles }),
   setGlobalSpeedLimit: (limitBps: number | null) =>
     invoke<void>("set_global_speed_limit", { limitBps }),
+  setAutomationFlags: (
+    autoSort: boolean,
+    autoExtractZip: boolean,
+    shutdownOnComplete: boolean
+  ) =>
+    invoke<void>("set_automation_flags", {
+      autoSort,
+      autoExtractZip,
+      shutdownOnComplete,
+    }),
+  getSidecarStatus: () => invoke<SidecarStatus>("get_sidecar_status"),
+  installYtdlpSidecar: () => invoke<SidecarStatus>("install_ytdlp_sidecar"),
+  probeMediaYtdlp: (url: string) =>
+    invoke<MediaExtractInfo>("probe_media_ytdlp", { url }),
+  downloadMediaYtdlp: (
+    url: string,
+    formatSpec: string | null,
+    audioOnly: boolean,
+    saveDir: string | undefined
+  ) =>
+    invoke<string>("download_media_ytdlp", {
+      url,
+      formatSpec,
+      audioOnly,
+      saveDir,
+    }),
+  extractZipArchive: (path: string) =>
+    invoke<string>("extract_zip_archive", { path }),
   openFileInOs: (path: string) => invoke<void>("open_file_in_os", { path }),
   revealInExplorer: (path: string) =>
     invoke<void>("reveal_in_explorer", { path }),
   onEvent: (handler: (event: DownloadEvent) => void): Promise<UnlistenFn> =>
     listen<DownloadEvent>("vayulyn://event", (evt) => handler(evt.payload)),
+  onMediaGrab: (handler: (url: string) => void): Promise<UnlistenFn> =>
+    listen<string>("vayulyn://media-grab", (evt) => handler(evt.payload)),
 };
 
 export function formatBytes(bytes?: number | null): string {

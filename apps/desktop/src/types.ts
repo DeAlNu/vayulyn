@@ -105,4 +105,33 @@ export interface EngineInfo {
   database_path: string;
   global_speed_limit_bps?: number | null;
   default_max_connections: number;
+  auto_sort: boolean;
+  auto_extract_zip: boolean;
+  shutdown_on_complete: boolean;
+}
+
+export interface SidecarStatus {
+  ffmpeg_available: boolean;
+  ytdlp_available: boolean;
+  ffmpeg_path?: string | null;
+  ytdlp_path?: string | null;
+}
+
+export interface MediaFormatOption {
+  format_id: string;
+  ext: string;
+  resolution: string;
+  note: string;
+  filesize?: number | null;
+  has_video: boolean;
+  has_audio: boolean;
+}
+
+export interface MediaExtractInfo {
+  title: string;
+  uploader?: string | null;
+  duration_secs?: number | null;
+  thumbnail?: string | null;
+  webpage_url: string;
+  formats: MediaFormatOption[];
 }

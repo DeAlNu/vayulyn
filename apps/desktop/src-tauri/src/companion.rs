@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use vayulyn_core::{DownloadEngine, DownloadRequest};
@@ -20,7 +21,7 @@ struct EnqueuePayload {
 }
 
 /// Spawns the loopback-only companion bridge on `127.0.0.1:47892`.
-pub fn spawn_companion_bridge(engine: DownloadEngine) {
+pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::bind(("127.0.0.1", COMPANION_PORT)).await else {
             return;
@@ -28,6 +29,7 @@ pub fn spawn_companion_bridge(engine: DownloadEngine) {
 
         while let Ok((mut socket, _)) = listener.accept().await {
             let eng = engine.clone();
+            let app = app_handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
                 let Ok(n) = socket.read(&mut buf).await else {
@@ -56,6 +58,34 @@ pub fn spawn_companion_bridge(engine: DownloadEngine) {
                     })
                     .to_string();
                     write_json(&mut socket, 200, &body).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api/v1/media" {
+                    let body_str = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b.trim());
+                    match serde_json::from_str::<EnqueuePayload>(body_str) {
+                        Ok(payload) => {
+                            let _ = app.emit("vayulyn://media-grab", &payload.url);
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                            write_json(
+                                &mut socket,
+                                200,
+                                r#"{"ok":true,"message":"opened in Vayulyn media grabber"}"#,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let out = serde_json::json!({
+                                "ok": false,
+                                "error": format!("invalid JSON payload: {err}"),
+                            })
+                            .to_string();
+                            write_json(&mut socket, 400, &out).await;
+                        }
+                    }
                     return;
                 }
 

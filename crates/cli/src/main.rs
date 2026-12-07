@@ -253,7 +253,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 connections,
             )
             .await?;
-            let final_media = vayulyn_core::hooks::remux_ts_to_mp4_if_available(saved).await?;
+            let final_media =
+                vayulyn_core::hooks::remux_ts_to_mp4_if_available(saved, None).await?;
             println!("Completed HLS stream: {}", final_media.display());
         }
         Commands::Mirror {

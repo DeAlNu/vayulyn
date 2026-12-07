@@ -57,6 +57,8 @@ pub struct EngineConfig {
     pub read_timeout_secs: u64,
     /// Whether to honor system/environment HTTP(S) proxy settings (`true` by default).
     pub use_system_proxy: bool,
+    /// Optional explicit proxy URL (`http://...`, `https://...`, or `socks5://...`).
+    pub proxy_url: Option<String>,
 }
 
 impl Default for EngineConfig {
@@ -73,6 +75,7 @@ impl Default for EngineConfig {
             connect_timeout_secs: 20,
             read_timeout_secs: 30,
             use_system_proxy: true,
+            proxy_url: None,
         }
     }
 }

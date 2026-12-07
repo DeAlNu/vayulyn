@@ -3,9 +3,12 @@ import {
   Activity,
   Archive,
   CheckCircle2,
+  ClipboardPaste,
+  Clock,
   Cpu,
   Download,
   ExternalLink,
+  FileArchive,
   FileText,
   Film,
   FolderOpen,
@@ -49,7 +52,7 @@ type CategoryKey =
 
 function classifyExt(filename: string): CategoryKey | null {
   const ext = filename.split(".").pop()?.toLowerCase() ?? "";
-  if (["mp4", "mkv", "webm", "mov", "avi", "m3u8"].includes(ext)) return "video";
+  if (["mp4", "mkv", "webm", "mov", "avi", "m3u8", "ts"].includes(ext)) return "video";
   if (["zip", "rar", "7z", "tar", "gz", "xz", "zst"].includes(ext)) return "archive";
   if (["exe", "msi", "apk", "appimage", "deb", "rpm", "iso", "dmg"].includes(ext))
     return "program";
@@ -76,16 +79,42 @@ export default function App() {
   const [category, setCategory] = useState<CategoryKey>("all");
   const [search, setSearch] = useState("");
   const [showAdd, setShowAdd] = useState(false);
+  const [addInitialTab, setAddInitialTab] = useState<"direct" | "media" | "batch">("direct");
+  const [addInitialUrl, setAddInitialUrl] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [refreshTarget, setRefreshTarget] = useState<DownloadRecord | null>(
     null
   );
+  const [scheduledTime, setScheduledTime] = useState("");
+  const [toast, setToast] = useState<string | null>(null);
 
   const t = translations[locale];
+
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4500);
+  };
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
   }, [darkMode]);
+
+  // Queue Scheduler ticker (checks every 15s if HH:MM matches)
+  useEffect(() => {
+    if (!scheduledTime) return;
+    const timer = setInterval(() => {
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      if (`${hh}:${mm}` === scheduledTime) {
+        setScheduledTime("");
+        void api.startAllQueued().then((count) => {
+          notify(`Scheduler triggered: started ${count} queued download(s)!`);
+        });
+      }
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [scheduledTime]);
 
   useEffect(() => {
     let mounted = true;
@@ -98,83 +127,97 @@ export default function App() {
         if (!mounted) return;
         setEngineInfo(info);
         setDownloads(list);
-        if (list.length > 0) {
-          setSelectedId(list[0].id);
-        }
+        if (list.length > 0) setSelectedId(list[0].id);
       } catch (err) {
         console.error("Failed to bootstrap Vayulyn:", err);
       }
     };
     void bootstrap();
 
-    let unlisten: (() => void) | undefined;
-    void api.onEvent((evt: DownloadEvent) => {
-      if (!mounted) return;
-      switch (evt.type) {
-        case "added":
-          setDownloads((prev) => [
-            evt.record,
-            ...prev.filter((d) => d.id !== evt.record.id),
-          ]);
-          setSelectedId(evt.record.id);
-          break;
-        case "state_changed":
-          setDownloads((prev) =>
-            prev.map((d) =>
-              d.id === evt.download_id
-                ? {
-                    ...d,
-                    status: evt.status,
-                    error_message: evt.error_message,
-                  }
-                : d
-            )
-          );
-          break;
-        case "progress":
-          setLiveProgress((prev) => ({ ...prev, [evt.download_id]: evt }));
-          setSpeedHistory((prev) => {
-            const next = [...(prev[evt.download_id] ?? []), evt.speed_bps];
-            return { ...prev, [evt.download_id]: next.slice(-30) };
-          });
-          setDownloads((prev) =>
-            prev.map((d) =>
-              d.id === evt.download_id
-                ? {
-                    ...d,
-                    downloaded_bytes: evt.downloaded_bytes,
-                    total_size: evt.total_size ?? d.total_size,
-                  }
-                : d
-            )
-          );
-          break;
-        case "completed":
-          setDownloads((prev) =>
-            prev.map((d) =>
-              d.id === evt.download_id
-                ? {
-                    ...d,
-                    status: "completed",
-                    final_path: evt.final_path,
-                    verified_checksum: evt.verified_checksum,
-                    downloaded_bytes: d.total_size ?? d.downloaded_bytes,
-                  }
-                : d
-            )
-          );
-          break;
-        case "removed":
-          setDownloads((prev) => prev.filter((d) => d.id !== evt.download_id));
-          break;
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
+    let unlistenEvents: (() => void) | undefined;
+    let unlistenMedia: (() => void) | undefined;
+
+    void api
+      .onEvent((evt: DownloadEvent) => {
+        if (!mounted) return;
+        switch (evt.type) {
+          case "added":
+            setDownloads((prev) => [
+              evt.record,
+              ...prev.filter((d) => d.id !== evt.record.id),
+            ]);
+            setSelectedId(evt.record.id);
+            break;
+          case "state_changed":
+            setDownloads((prev) =>
+              prev.map((d) =>
+                d.id === evt.download_id
+                  ? {
+                      ...d,
+                      status: evt.status,
+                      error_message: evt.error_message,
+                    }
+                  : d
+              )
+            );
+            break;
+          case "progress":
+            setLiveProgress((prev) => ({ ...prev, [evt.download_id]: evt }));
+            setSpeedHistory((prev) => {
+              const next = [...(prev[evt.download_id] ?? []), evt.speed_bps];
+              return { ...prev, [evt.download_id]: next.slice(-30) };
+            });
+            setDownloads((prev) =>
+              prev.map((d) =>
+                d.id === evt.download_id
+                  ? {
+                      ...d,
+                      downloaded_bytes: evt.downloaded_bytes,
+                      total_size: evt.total_size ?? d.total_size,
+                    }
+                  : d
+              )
+            );
+            break;
+          case "completed":
+            setDownloads((prev) =>
+              prev.map((d) =>
+                d.id === evt.download_id
+                  ? {
+                      ...d,
+                      status: "completed",
+                      final_path: evt.final_path,
+                      verified_checksum: evt.verified_checksum,
+                      downloaded_bytes: d.total_size ?? d.downloaded_bytes,
+                    }
+                  : d
+              )
+            );
+            break;
+          case "removed":
+            setDownloads((prev) => prev.filter((d) => d.id !== evt.download_id));
+            break;
+        }
+      })
+      .then((fn) => {
+        unlistenEvents = fn;
+      });
+
+    void api
+      .onMediaGrab((mediaUrl: string) => {
+        if (!mounted) return;
+        setAddInitialTab("media");
+        setAddInitialUrl(mediaUrl);
+        setShowAdd(true);
+      })
+      .then((fn) => {
+        unlistenMedia = fn;
+      });
 
     return () => {
       mounted = false;
-      if (unlisten) unlisten();
+      if (unlistenEvents) unlistenEvents();
+      if (unlistenMedia) unlistenMedia();
     };
   }, []);
 
@@ -188,17 +231,52 @@ export default function App() {
       .catch(() => {});
   }, [selectedId]);
 
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      const urls = await api.expandBatchUrls(text);
+      if (urls.length === 0) {
+        notify("No HTTP/HTTPS URL found in clipboard.");
+        return;
+      }
+      if (urls.length > 1) {
+        setAddInitialTab("batch");
+        setAddInitialUrl("");
+        setShowAdd(true);
+        notify(`Detected ${urls.length} links — paste them into Batch LinkGrabber!`);
+        return;
+      }
+      const single = urls[0];
+      const isVideoSite = /(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|vimeo\.com|twitch\.tv|x\.com)/i.test(
+        single
+      );
+      setAddInitialTab(isVideoSite ? "media" : "direct");
+      setAddInitialUrl(single);
+      setShowAdd(true);
+    } catch {
+      setAddInitialTab("direct");
+      setAddInitialUrl("");
+      setShowAdd(true);
+    }
+  };
+
   const filteredDownloads = useMemo(() => {
     const q = search.trim().toLowerCase();
     return downloads.filter((d) => {
-      if (q && !d.filename.toLowerCase().includes(q) && !d.url.toLowerCase().includes(q)) {
+      if (
+        q &&
+        !d.filename.toLowerCase().includes(q) &&
+        !d.url.toLowerCase().includes(q)
+      ) {
         return false;
       }
       switch (category) {
         case "all":
           return true;
         case "active":
-          return ["queued", "probing", "downloading", "verifying"].includes(d.status);
+          return ["queued", "probing", "downloading", "verifying"].includes(
+            d.status
+          );
         case "completed":
           return d.status === "completed";
         case "paused":
@@ -235,14 +313,48 @@ export default function App() {
     await api.resumeDownload(downloadId);
   };
 
-  const handleSaveSpeedLimit = async (limitBps: number | null) => {
-    await api.setGlobalSpeedLimit(limitBps);
-    setEngineInfo((prev) =>
-      prev ? { ...prev, global_speed_limit_bps: limitBps } : prev
+  const handleSaveSettings = async (opts: {
+    limitBps: number | null;
+    autoSort: boolean;
+    autoExtractZip: boolean;
+    shutdownOnComplete: boolean;
+    scheduledTime: string;
+  }) => {
+    await api.setGlobalSpeedLimit(opts.limitBps);
+    await api.setAutomationFlags(
+      opts.autoSort,
+      opts.autoExtractZip,
+      opts.shutdownOnComplete
     );
+    setScheduledTime(opts.scheduledTime);
+    setEngineInfo((prev) =>
+      prev
+        ? {
+            ...prev,
+            global_speed_limit_bps: opts.limitBps,
+            auto_sort: opts.autoSort,
+            auto_extract_zip: opts.autoExtractZip,
+            shutdown_on_complete: opts.shutdownOnComplete,
+          }
+        : prev
+    );
+    notify("Engine settings updated.");
   };
 
-  const sidebarItems: { key: CategoryKey; icon: React.ReactNode; label: string }[] = [
+  const handleExtractZip = async (path: string) => {
+    try {
+      const outDir = await api.extractZipArchive(path);
+      notify(`Extracted safely to: ${outDir}`);
+    } catch (err) {
+      notify(`Extract failed: ${String(err)}`);
+    }
+  };
+
+  const sidebarItems: {
+    key: CategoryKey;
+    icon: React.ReactNode;
+    label: string;
+  }[] = [
     { key: "all", icon: <Download className="h-4 w-4" />, label: t.categories.all },
     { key: "active", icon: <Activity className="h-4 w-4" />, label: t.categories.active },
     { key: "completed", icon: <CheckCircle2 className="h-4 w-4" />, label: t.categories.completed },
@@ -277,15 +389,20 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight">Vayulyn</h1>
               <span className="rounded-md bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-400">
-                v{engineInfo?.version ?? "0.1.0"}
+                v{engineInfo?.version ?? "0.4.0"}
               </span>
+              {scheduledTime && (
+                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                  <Clock className="h-3 w-3" /> {scheduledTime}
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-slate-400">{t.tagline}</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
-          <div className="relative hidden w-64 sm:block">
+        <div className="flex items-center gap-2">
+          <div className="relative hidden w-56 md:block">
             <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-slate-400" />
             <input
               type="text"
@@ -299,6 +416,16 @@ export default function App() {
               }`}
             />
           </div>
+
+          <button
+            type="button"
+            onClick={() => void handlePasteClipboard()}
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-700/80 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300"
+            title="Grab URL from Clipboard (Direct, YouTube/1000+ Sites, or Batch)"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            Paste URL
+          </button>
 
           <button
             type="button"
@@ -321,7 +448,11 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setShowAdd(true)}
+            onClick={() => {
+              setAddInitialTab("direct");
+              setAddInitialUrl("");
+              setShowAdd(true);
+            }}
             className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110"
           >
             <Plus className="h-4 w-4" />
@@ -329,6 +460,12 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {toast && (
+        <div className="border-b border-cyan-500/30 bg-cyan-950/60 px-4 py-2 text-xs text-cyan-200">
+          {toast}
+        </div>
+      )}
 
       {/* Main Content */}
       <div className="flex min-h-0 flex-1">
@@ -361,7 +498,7 @@ export default function App() {
             })}
           </nav>
 
-          <div className="mt-auto rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-xs">
+          <div className="mt-auto space-y-1 rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-xs">
             <div className="flex items-center justify-between text-slate-400">
               <span className="inline-flex items-center gap-1.5">
                 <Gauge className="h-3.5 w-3.5 text-cyan-400" />
@@ -372,10 +509,13 @@ export default function App() {
               </span>
             </div>
             {engineInfo?.global_speed_limit_bps ? (
-              <div className="mt-1 text-[11px] text-amber-400">
+              <div className="text-[11px] text-amber-400">
                 Cap: {formatBytes(engineInfo.global_speed_limit_bps)}/s
               </div>
             ) : null}
+            <div className="text-[10px] text-slate-500">
+              Bridge: 127.0.0.1:47892
+            </div>
           </div>
         </aside>
 
@@ -391,14 +531,32 @@ export default function App() {
                 <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
                   {t.emptyHint}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setShowAdd(true)}
-                  className="mt-5 inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
-                >
-                  <Plus className="h-4 w-4" />
-                  {t.newDownload}
-                </button>
+                <div className="mt-5 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddInitialTab("direct");
+                      setAddInitialUrl("");
+                      setShowAdd(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                  >
+                    <Plus className="h-4 w-4" />
+                    {t.newDownload}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAddInitialTab("media");
+                      setAddInitialUrl("");
+                      setShowAdd(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                  >
+                    <Film className="h-4 w-4 text-cyan-400" />
+                    Video (1,000+ Sites)
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="space-y-2.5">
@@ -406,6 +564,7 @@ export default function App() {
                   const prog = liveProgress[dl.id];
                   const segs = prog?.segments ?? savedSegments[dl.id] ?? [];
                   const isSelected = dl.id === selectedId;
+                  const isZip = dl.filename.toLowerCase().endsWith(".zip");
                   const pct =
                     dl.total_size && dl.total_size > 0
                       ? Math.min(
@@ -480,6 +639,18 @@ export default function App() {
                             </button>
                           ) : dl.status === "completed" ? (
                             <>
+                              {isZip && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleExtractZip(dl.final_path)
+                                  }
+                                  className="rounded-lg bg-slate-800 p-1.5 text-violet-300 hover:bg-slate-700"
+                                  title="Extract ZIP safely"
+                                >
+                                  <FileArchive className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>
@@ -573,7 +744,8 @@ export default function App() {
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-slate-300">
                       {t.inspector.segments} (
-                      {(liveProgress[selected.id]?.segments ??
+                      {(
+                        liveProgress[selected.id]?.segments ??
                         savedSegments[selected.id] ??
                         []
                       ).length}{" "}
@@ -635,8 +807,11 @@ export default function App() {
           locale={locale}
           defaultDir={engineInfo?.default_download_dir ?? ""}
           defaultConnections={engineInfo?.default_max_connections ?? 8}
+          initialTab={addInitialTab}
+          initialUrl={addInitialUrl}
           onClose={() => setShowAdd(false)}
           onSubmit={handleAdd}
+          onNotify={notify}
         />
       )}
 
@@ -654,9 +829,13 @@ export default function App() {
           locale={locale}
           darkMode={darkMode}
           globalSpeedLimitBps={engineInfo?.global_speed_limit_bps}
+          autoSort={engineInfo?.auto_sort ?? false}
+          autoExtractZip={engineInfo?.auto_extract_zip ?? false}
+          shutdownOnComplete={engineInfo?.shutdown_on_complete ?? false}
+          scheduledTime={scheduledTime}
           onChangeLocale={setLocale}
           onToggleDark={setDarkMode}
-          onSaveSpeedLimit={handleSaveSpeedLimit}
+          onSaveSettings={handleSaveSettings}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -664,10 +843,10 @@ export default function App() {
   );
 }
 
-const StatusBadge: React.FC<{ status: DownloadRecord["status"]; label: string }> = ({
-  status,
-  label,
-}) => {
+const StatusBadge: React.FC<{
+  status: DownloadRecord["status"];
+  label: string;
+}> = ({ status, label }) => {
   const styles: Record<DownloadRecord["status"], string> = {
     queued: "bg-slate-700/60 text-slate-300",
     probing: "bg-indigo-500/20 text-indigo-300",

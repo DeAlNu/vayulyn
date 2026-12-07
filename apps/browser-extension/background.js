@@ -227,5 +227,31 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     });
     return true;
   }
+
+  if (msg.type === "GRAB_PAGE_VIDEO") {
+    const tabId = _sender.tab?.id;
+    const sniffed = tabId !== undefined ? tabMediaMap.get(tabId) || [] : [];
+    const targetUrl = sniffed[0]?.url || msg.videoSrc || msg.pageUrl;
+    const isDirectOrStream = Boolean(sniffed[0]?.url || msg.videoSrc);
+
+    const endpoint = isDirectOrStream ? "/api/v1/enqueue" : "/api/v1/media";
+    collectSessionHeaders(targetUrl, msg.pageUrl).then(async (headers) => {
+      try {
+        const res = await fetch(`${COMPANION_BASE}${endpoint}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: targetUrl,
+            referrer_page_url: msg.pageUrl,
+            headers,
+          }),
+        });
+        sendResponse({ ok: res.ok });
+      } catch {
+        sendResponse({ ok: false });
+      }
+    });
+    return true;
+  }
   return false;
 });

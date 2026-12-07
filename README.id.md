@@ -68,6 +68,7 @@ Detail desain teknis lengkap tersedia di [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] **M2 & M3 — Aplikasi Desktop Windows & Rilis Pertama (`v0.1.0`):** UI Tauri v2 + React/TS/Tailwind (Gelap/Terang, EN/ID, visualisasi segmen *real-time*, grafik kecepatan, *System Tray*, Pembaruan Link 1-Klik) + rilis GitHub otomatis (`.msi`, NSIS `.exe`, CLI `.zip`/`.tar.gz`, `SHA256SUMS`).
 - [x] **M4 — Setara IDM (`v0.2.0`):** Ekstensi Browser Manifest V3 (Chrome/Edge/Firefox) + `stdio` Native Messaging Host + *loopback companion bridge* + engine & *sniffer* aliran paralel HLS (`.m3u8`).
 - [x] **M5 — Melampaui IDM (`v0.3.0`):** Engine *Multi-Mirror failover*, sortir kategori otomatis & adapter *sidecar* `FFmpeg`/`yt-dlp` (*remux lossless* `.ts -> .mp4`), manifest Scoop, serta matriks rilis otomatis **Linux Desktop (`.AppImage` / `.deb`)**.
+- [x] **M5.5 — Paket Power User Desktop Windows (`v0.4.0`):** *Video Grabber* `yt-dlp` (1.000+ situs + *auto-install* 1-klik), *Batch Pattern* & *Clipboard LinkGrabber*, dekripsi HLS **AES-128** & **DASH (`.mpd`)**, tombol melayang video ala IDM di ekstensi MV3, *auto-extract* `.zip` aman anti *Zip-Slip*, *Auto-Sort*, *Queue Scheduler*, *Auto-Shutdown*, *Custom Headers* & Proxy SOCKS5.
 - [ ] **M6 — Ekspansi Lintas Platform (`v1.0.0`):** Aplikasi Android (`.apk`, *Scoped Storage*, *Share-Sheet*, *Foreground Service*), BitTorrent/Magnet, HTTP/3 (QUIC), dan sinkronisasi LAN Desktop ↔ Android.
 
 ---

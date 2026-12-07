@@ -7,19 +7,36 @@ mod companion;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use vayulyn_core::{
-    hooks::{detect_sidecars, SidecarStatus},
-    DownloadEngine, DownloadRecord, DownloadRequest, EngineConfig, ExpectedChecksum, ProbeMetadata,
-    Segment,
+    batch::extract_and_expand_urls,
+    dash::download_dash_stream,
+    hls::download_hls_stream,
+    hooks::{
+        auto_sort_file, cancel_system_shutdown, detect_sidecars, download_ytdlp_media,
+        extract_zip_safe, probe_ytdlp_media, remux_ts_to_mp4_if_available,
+        schedule_system_shutdown, MediaExtractInfo, SidecarStatus,
+    },
+    DownloadEngine, DownloadEvent, DownloadRecord, DownloadRequest, DownloadStatus, EngineConfig,
+    ExpectedChecksum, ProbeMetadata, Segment,
 };
+
+struct AutomationFlags {
+    auto_sort: AtomicBool,
+    auto_extract_zip: AtomicBool,
+    shutdown_on_complete: AtomicBool,
+}
 
 struct AppState {
     engine: DownloadEngine,
+    local_bin_dir: PathBuf,
+    automation: Arc<AutomationFlags>,
 }
 
 #[derive(Debug, Serialize)]
@@ -29,6 +46,9 @@ struct EngineInfo {
     database_path: String,
     global_speed_limit_bps: Option<u64>,
     default_max_connections: usize,
+    auto_sort: bool,
+    auto_extract_zip: bool,
+    shutdown_on_complete: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,6 +73,12 @@ fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
         database_path: cfg.database_path.to_string_lossy().into_owned(),
         global_speed_limit_bps: cfg.global_speed_limit_bps,
         default_max_connections: cfg.default_max_connections,
+        auto_sort: state.automation.auto_sort.load(Ordering::Relaxed),
+        auto_extract_zip: state.automation.auto_extract_zip.load(Ordering::Relaxed),
+        shutdown_on_complete: state
+            .automation
+            .shutdown_on_complete
+            .load(Ordering::Relaxed),
     }
 }
 
@@ -111,6 +137,76 @@ async fn add_and_start_download(
 }
 
 #[tauri::command]
+fn expand_batch_urls(raw_text: String) -> Vec<String> {
+    extract_and_expand_urls(&raw_text)
+}
+
+#[tauri::command]
+async fn add_batch_downloads(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    save_dir: Option<String>,
+    max_connections: Option<usize>,
+    start_immediately: bool,
+) -> Result<Vec<DownloadRecord>, String> {
+    let mut added = Vec::new();
+    for url in urls {
+        let req = DownloadRequest {
+            url,
+            save_dir: save_dir.as_ref().map(PathBuf::from),
+            filename: None,
+            referrer_page_url: None,
+            headers: BTreeMap::new(),
+            max_connections,
+            speed_limit_bps: None,
+            expected_checksum: None,
+        };
+        if let Ok(rec) = state.engine.add_download(req).await {
+            if start_immediately {
+                let _ = state.engine.start_background(&rec.id);
+            }
+            added.push(rec);
+        }
+    }
+    Ok(added)
+}
+
+#[tauri::command]
+async fn download_stream_url(
+    state: State<'_, AppState>,
+    url: String,
+    save_dir: Option<String>,
+    filename: Option<String>,
+    headers: BTreeMap<String, String>,
+) -> Result<String, String> {
+    let dir = save_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
+    let client = reqwest::Client::builder()
+        .user_agent(&state.engine.config().user_agent)
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let is_dash = url.to_ascii_lowercase().contains(".mpd");
+    let saved = if is_dash {
+        let name = filename.unwrap_or_else(|| "dash_stream.mp4".to_string());
+        download_dash_stream(&client, &url, &headers, &dir, &name)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        let name = filename.unwrap_or_else(|| "hls_stream.ts".to_string());
+        let ts_path = download_hls_stream(&client, &url, &headers, &dir, &name, 6)
+            .await
+            .map_err(|e| e.to_string())?;
+        remux_ts_to_mp4_if_available(ts_path, Some(state.local_bin_dir.clone()))
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    Ok(saved.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 async fn pause_download(state: State<'_, AppState>, download_id: String) -> Result<(), String> {
     state
         .engine
@@ -125,6 +221,20 @@ fn resume_download(state: State<'_, AppState>, download_id: String) -> Result<()
         .engine
         .start_background(&download_id)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_all_queued(state: State<'_, AppState>) -> Result<usize, String> {
+    let list = state.engine.list_downloads().map_err(|e| e.to_string())?;
+    let mut started = 0usize;
+    for rec in list {
+        if matches!(rec.status, DownloadStatus::Queued | DownloadStatus::Paused)
+            && state.engine.start_background(&rec.id).is_ok()
+        {
+            started += 1;
+        }
+    }
+    Ok(started)
 }
 
 #[tauri::command]
@@ -154,13 +264,102 @@ async fn delete_download(
 }
 
 #[tauri::command]
-fn get_sidecar_status() -> SidecarStatus {
-    detect_sidecars()
+fn set_global_speed_limit(state: State<'_, AppState>, limit_bps: Option<u64>) {
+    state.engine.set_global_speed_limit(limit_bps);
 }
 
 #[tauri::command]
-fn set_global_speed_limit(state: State<'_, AppState>, limit_bps: Option<u64>) {
-    state.engine.set_global_speed_limit(limit_bps);
+fn set_automation_flags(
+    state: State<'_, AppState>,
+    auto_sort: bool,
+    auto_extract_zip: bool,
+    shutdown_on_complete: bool,
+) {
+    state
+        .automation
+        .auto_sort
+        .store(auto_sort, Ordering::Relaxed);
+    state
+        .automation
+        .auto_extract_zip
+        .store(auto_extract_zip, Ordering::Relaxed);
+    state
+        .automation
+        .shutdown_on_complete
+        .store(shutdown_on_complete, Ordering::Relaxed);
+    if !shutdown_on_complete {
+        let _ = cancel_system_shutdown();
+    }
+}
+
+#[tauri::command]
+fn get_sidecar_status(state: State<'_, AppState>) -> SidecarStatus {
+    detect_sidecars(Some(&state.local_bin_dir))
+}
+
+#[tauri::command]
+async fn install_ytdlp_sidecar(state: State<'_, AppState>) -> Result<SidecarStatus, String> {
+    #[cfg(windows)]
+    let (url, fname) = (
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        "yt-dlp.exe",
+    );
+    #[cfg(not(windows))]
+    let (url, fname) = (
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+        "yt-dlp",
+    );
+
+    let mut req = DownloadRequest::new(url);
+    req.save_dir = Some(state.local_bin_dir.clone());
+    req.filename = Some(fname.to_string());
+    let _ = state
+        .engine
+        .download_now(req)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    Ok(detect_sidecars(Some(&state.local_bin_dir)))
+}
+
+#[tauri::command]
+async fn probe_media_ytdlp(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<MediaExtractInfo, String> {
+    probe_ytdlp_media(url, Some(state.local_bin_dir.clone()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn download_media_ytdlp(
+    state: State<'_, AppState>,
+    url: String,
+    format_spec: Option<String>,
+    audio_only: bool,
+    save_dir: Option<String>,
+) -> Result<String, String> {
+    let dir = save_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
+    download_ytdlp_media(
+        url,
+        format_spec,
+        audio_only,
+        dir,
+        Some(state.local_bin_dir.clone()),
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn extract_zip_archive(path: String) -> Result<String, String> {
+    let out = extract_zip_safe(PathBuf::from(path))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(out.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -261,38 +460,88 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn default_engine_config() -> EngineConfig {
+fn default_paths() -> (EngineConfig, PathBuf) {
     let download_dir = dirs::download_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Vayulyn");
     let data_dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Vayulyn");
+    let bin_dir = data_dir.join("bin");
 
-    EngineConfig {
+    let cfg = EngineConfig {
         default_download_dir: download_dir,
         database_path: data_dir.join("vayulyn.db"),
         ..EngineConfig::default()
-    }
+    };
+    (cfg, bin_dir)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let engine = DownloadEngine::new(default_engine_config())
-        .expect("failed to initialize Vayulyn core download engine");
+    let (cfg, local_bin_dir) = default_paths();
+    let default_dir = cfg.default_download_dir.clone();
+    let engine = DownloadEngine::new(cfg).expect("failed to initialize Vayulyn core engine");
+    let automation = Arc::new(AutomationFlags {
+        auto_sort: AtomicBool::new(false),
+        auto_extract_zip: AtomicBool::new(false),
+        shutdown_on_complete: AtomicBool::new(false),
+    });
+
     let event_engine = engine.clone();
     let companion_engine = engine.clone();
+    let post_automation = Arc::clone(&automation);
 
     tauri::Builder::default()
-        .manage(AppState { engine })
+        .manage(AppState {
+            engine,
+            local_bin_dir,
+            automation,
+        })
         .setup(move |app| {
             let _ = setup_tray(app.handle());
-            companion::spawn_companion_bridge(companion_engine);
+            companion::spawn_companion_bridge(companion_engine, app.handle().clone());
+
             let app_handle = app.handle().clone();
             let mut rx = event_engine.subscribe();
+            let hook_engine = event_engine.clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(evt) = rx.recv().await {
                     let _ = app_handle.emit("vayulyn://event", &evt);
+
+                    if let DownloadEvent::Completed { final_path, .. } = evt {
+                        let mut active_path = final_path;
+                        if post_automation.auto_extract_zip.load(Ordering::Relaxed)
+                            && active_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                        {
+                            let _ = extract_zip_safe(active_path.clone()).await;
+                        }
+                        if post_automation.auto_sort.load(Ordering::Relaxed) {
+                            if let Ok(moved) = auto_sort_file(&active_path, &default_dir) {
+                                active_path = moved;
+                            }
+                        }
+                        let _ = active_path;
+                        if post_automation.shutdown_on_complete.load(Ordering::Relaxed) {
+                            let has_active = hook_engine.list_downloads().is_ok_and(|list| {
+                                list.iter().any(|d| {
+                                    matches!(
+                                        d.status,
+                                        DownloadStatus::Queued
+                                            | DownloadStatus::Probing
+                                            | DownloadStatus::Downloading
+                                            | DownloadStatus::Verifying
+                                    )
+                                })
+                            });
+                            if !has_active {
+                                let _ = schedule_system_shutdown();
+                            }
+                        }
+                    }
                 }
             });
             Ok(())
@@ -303,12 +552,21 @@ pub fn run() {
             get_segments,
             probe_url,
             add_and_start_download,
+            expand_batch_urls,
+            add_batch_downloads,
+            download_stream_url,
             pause_download,
             resume_download,
+            start_all_queued,
             refresh_download_link,
             delete_download,
             set_global_speed_limit,
+            set_automation_flags,
             get_sidecar_status,
+            install_ytdlp_sidecar,
+            probe_media_ytdlp,
+            download_media_ytdlp,
+            extract_zip_archive,
             open_file_in_os,
             reveal_in_explorer,
         ])

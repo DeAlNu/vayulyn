@@ -68,6 +68,7 @@ Read the full technical design in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] **M2 & M3 — Windows Desktop App & First Release (`v0.1.0`):** Tauri v2 + React/TS/Tailwind UI (Dark/Light, EN/ID, live segment visualizer, speed sparkline, system tray, One-Click Smart Link Refresh) + automated GitHub Releases (`.msi`, NSIS `.exe`, CLI `.zip`/`.tar.gz`, `SHA256SUMS`).
 - [x] **M4 — IDM Parity (`v0.2.0`):** Manifest V3 Browser Extension (Chrome/Edge/Firefox) + `stdio` Native Messaging Host + loopback companion bridge + HLS (`.m3u8`) parallel stream engine & media sniffer.
 - [x] **M5 — Beyond IDM (`v0.3.0`):** Multi-Mirror failover engine, automatic category sorting & `FFmpeg`/`yt-dlp` sidecar adapters (lossless `.ts -> .mp4` remux), Scoop manifest, and **Linux Desktop (`.AppImage` / `.deb`)** automated release matrix.
+- [x] **M5.5 — Full Windows Desktop Power Suite (`v0.4.0`):** Integrated `yt-dlp` Video Grabber (1,000+ sites + 1-click install), Batch Pattern & Clipboard LinkGrabber, HLS **AES-128** decryption & **DASH (`.mpd`)** dual-track muxing, IDM-style floating video button in MV3 extension, Zip-Slip safe `.zip` auto-extract, Auto-Sort, Queue Scheduler, Auto-Shutdown, Custom Headers & SOCKS5 Proxy.
 - [ ] **M6 — Cross-Platform Expansion (`v1.0.0`):** Android app (`.apk`, Scoped Storage, Share-Sheet capture, Foreground Service), BitTorrent/Magnet, HTTP/3 (QUIC), and Desktop ↔ Android LAN sync.
 
 ---

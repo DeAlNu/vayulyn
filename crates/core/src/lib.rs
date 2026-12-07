@@ -3,8 +3,10 @@
 //! This crate contains zero UI or OS-driver dependencies so the exact same engine
 //! powers Windows Desktop, Android, Linux, and CLI targets.
 
+pub mod batch;
 pub mod checksum;
 pub mod config;
+pub mod dash;
 pub mod engine;
 pub mod error;
 pub mod hls;

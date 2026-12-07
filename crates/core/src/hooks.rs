@@ -1,9 +1,13 @@
-//! Post-download automation hooks & optional external sidecar adapters (`FFmpeg`, `yt-dlp`).
+//! Post-download automation hooks, Zip-Slip safe archive extractor, system shutdown,
+//! and optional `FFmpeg` / `yt-dlp` sidecar adapters.
 
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+use zip::ZipArchive;
 
 use crate::error::{Result, VayulynError};
 use crate::io::resolve_non_colliding_path;
@@ -62,7 +66,7 @@ pub fn auto_sort_file(file_path: &Path, base_dir: &Path) -> Result<PathBuf> {
     let fname = file_path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| VayulynError::Io(std::io::Error::other("invalid file path")))?;
+        .ok_or_else(|| VayulynError::Io(io::Error::other("invalid file path")))?;
 
     let category = FileCategory::from_filename(fname);
     let target_dir = base_dir.join(category.folder_name());
@@ -74,42 +78,299 @@ pub fn auto_sort_file(file_path: &Path, base_dir: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Availability status of optional media power-tools on the host system.
+/// Safely extracts a `.zip` archive into a sibling directory, defending against Zip-Slip
+/// (`../`) path traversal attacks.
+pub async fn extract_zip_safe(zip_path: PathBuf) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || extract_zip_safe_sync(&zip_path))
+        .await
+        .map_err(|e| VayulynError::Io(io::Error::other(e)))?
+}
+
+/// Synchronous Zip-Slip safe extractor.
+pub fn extract_zip_safe_sync(zip_path: &Path) -> Result<PathBuf> {
+    let file = File::open(zip_path)?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| VayulynError::Io(io::Error::other(e.to_string())))?;
+
+    let stem = zip_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("extracted");
+    let parent = zip_path.parent().unwrap_or_else(|| Path::new("."));
+    let out_dir = resolve_non_colliding_path(&parent.join(stem));
+    std::fs::create_dir_all(&out_dir)?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| VayulynError::Io(io::Error::other(e.to_string())))?;
+        // `enclosed_name()` rejects absolute paths and `..` traversal components.
+        let Some(safe_rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out_path = out_dir.join(safe_rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(p) = out_path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let mut out_file = File::create(&out_path)?;
+            io::copy(&mut entry, &mut out_file)?;
+        }
+    }
+
+    Ok(out_dir)
+}
+
+/// Availability & resolved binary paths of optional media sidecar tools (`FFmpeg`, `yt-dlp`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarStatus {
     pub ffmpeg_available: bool,
     pub ytdlp_available: bool,
+    pub ffmpeg_path: Option<String>,
+    pub ytdlp_path: Option<String>,
 }
 
-/// Probes whether `ffmpeg` and `yt-dlp` are accessible on the system `PATH`.
+/// Resolves a binary either inside `local_bin_dir` (e.g. `%LOCALAPPDATA%\Vayulyn\bin`) or on `PATH`.
 #[must_use]
-pub fn detect_sidecars() -> SidecarStatus {
+pub fn resolve_tool_binary(bin_name: &str, local_bin_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = local_bin_dir {
+        #[cfg(windows)]
+        let candidate = dir.join(format!("{bin_name}.exe"));
+        #[cfg(not(windows))]
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let check_arg = if bin_name == "ffmpeg" {
+        "-version"
+    } else {
+        "--version"
+    };
+    if Command::new(bin_name)
+        .arg(check_arg)
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(PathBuf::from(bin_name));
+    }
+    None
+}
+
+/// Probes whether `ffmpeg` and `yt-dlp` are accessible locally or on the system `PATH`.
+#[must_use]
+pub fn detect_sidecars(local_bin_dir: Option<&Path>) -> SidecarStatus {
+    let ffmpeg = resolve_tool_binary("ffmpeg", local_bin_dir);
+    let ytdlp = resolve_tool_binary("yt-dlp", local_bin_dir);
     SidecarStatus {
-        ffmpeg_available: is_tool_available("ffmpeg", &["-version"]),
-        ytdlp_available: is_tool_available("yt-dlp", &["--version"]),
+        ffmpeg_available: ffmpeg.is_some(),
+        ytdlp_available: ytdlp.is_some(),
+        ffmpeg_path: ffmpeg.map(|p| p.to_string_lossy().into_owned()),
+        ytdlp_path: ytdlp.map(|p| p.to_string_lossy().into_owned()),
     }
 }
 
-fn is_tool_available(bin: &str, args: &[&str]) -> bool {
-    Command::new(bin)
-        .args(args)
-        .output()
-        .is_ok_and(|out| out.status.success())
+/// A single selectable media quality option returned by `yt-dlp`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaFormatOption {
+    pub format_id: String,
+    pub ext: String,
+    pub resolution: String,
+    pub note: String,
+    pub filesize: Option<u64>,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+/// Extracted metadata for a media page URL (1,000+ supported sites via `yt-dlp`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaExtractInfo {
+    pub title: String,
+    pub uploader: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub thumbnail: Option<String>,
+    pub webpage_url: String,
+    pub formats: Vec<MediaFormatOption>,
+}
+
+/// Runs `yt-dlp --dump-single-json --no-playlist` to extract available video/audio formats.
+pub async fn probe_ytdlp_media(
+    url: String,
+    local_bin_dir: Option<PathBuf>,
+) -> Result<MediaExtractInfo> {
+    tokio::task::spawn_blocking(move || {
+        let bin = resolve_tool_binary("yt-dlp", local_bin_dir.as_deref()).ok_or_else(|| {
+            VayulynError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "yt-dlp is not installed — click 'Auto-Install yt-dlp' in Vayulyn to enable 1,000+ media sites",
+            ))
+        })?;
+
+        let out = Command::new(bin)
+            .args(["--dump-single-json", "--no-playlist", "--no-warnings", &url])
+            .output()?;
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(VayulynError::Io(io::Error::other(format!(
+                "yt-dlp probe failed: {stderr}"
+            ))));
+        }
+
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let title = val
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Untitled Media")
+            .to_string();
+        let uploader = val
+            .get("uploader")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let duration_secs = val.get("duration").and_then(serde_json::Value::as_u64);
+        let thumbnail = val
+            .get("thumbnail")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let webpage_url = val
+            .get("webpage_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&url)
+            .to_string();
+
+        let mut formats = Vec::new();
+        if let Some(arr) = val.get("formats").and_then(|v| v.as_array()) {
+            for f in arr {
+                let format_id = f
+                    .get("format_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ext = f
+                    .get("ext")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("mp4")
+                    .to_string();
+                if format_id.is_empty() || ext == "mhtml" {
+                    continue;
+                }
+                let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+                let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+                let has_video = vcodec != "none";
+                let has_audio = acodec != "none";
+                if !has_video && !has_audio {
+                    continue;
+                }
+                let resolution = f
+                    .get("resolution")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(if has_video { "video" } else { "audio only" })
+                    .to_string();
+                let note = f
+                    .get("format_note")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let filesize = f
+                    .get("filesize")
+                    .or_else(|| f.get("filesize_approx"))
+                    .and_then(serde_json::Value::as_u64);
+
+                formats.push(MediaFormatOption {
+                    format_id,
+                    ext,
+                    resolution,
+                    note,
+                    filesize,
+                    has_video,
+                    has_audio,
+                });
+            }
+        }
+        formats.reverse();
+
+        Ok(MediaExtractInfo {
+            title,
+            uploader,
+            duration_secs,
+            thumbnail,
+            webpage_url,
+            formats,
+        })
+    })
+    .await
+    .map_err(|e| VayulynError::Io(io::Error::other(e)))?
+}
+
+/// Downloads a video or audio track via `yt-dlp` (using `FFmpeg` automatically if available).
+pub async fn download_ytdlp_media(
+    url: String,
+    format_spec: Option<String>,
+    audio_only: bool,
+    save_dir: PathBuf,
+    local_bin_dir: Option<PathBuf>,
+) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let bin = resolve_tool_binary("yt-dlp", local_bin_dir.as_deref()).ok_or_else(|| {
+            VayulynError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "yt-dlp is not installed",
+            ))
+        })?;
+        std::fs::create_dir_all(&save_dir)?;
+
+        let mut cmd = Command::new(bin);
+        cmd.args(["--no-playlist", "--no-warnings", "-P"])
+            .arg(&save_dir)
+            .args(["-o", "%(title)s.%(ext)s"]);
+
+        if let Some(ffmpeg) = resolve_tool_binary("ffmpeg", local_bin_dir.as_deref()) {
+            if let Some(parent) = ffmpeg.parent() {
+                if !parent.as_os_str().is_empty() {
+                    cmd.arg("--ffmpeg-location").arg(parent);
+                }
+            }
+        }
+
+        if audio_only {
+            cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]);
+        } else if let Some(spec) = format_spec.filter(|s| !s.trim().is_empty()) {
+            cmd.args(["-f", &spec]);
+        } else {
+            cmd.args(["-f", "bestvideo+bestaudio/best"]);
+        }
+
+        cmd.arg(&url);
+        let out = cmd.output()?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(VayulynError::Io(io::Error::other(format!(
+                "yt-dlp download failed: {stderr}"
+            ))));
+        }
+
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    })
+    .await
+    .map_err(|e| VayulynError::Io(io::Error::other(e)))?
 }
 
 /// Losslessly remuxes an HLS `.ts` file to `.mp4` using `ffmpeg -c copy` if installed.
-///
-/// Returns the `.mp4` path on success, or leaves `input_ts` untouched and returns `Ok(input_ts)`
-/// when `ffmpeg` is unavailable.
-pub async fn remux_ts_to_mp4_if_available(input_ts: PathBuf) -> Result<PathBuf> {
+pub async fn remux_ts_to_mp4_if_available(
+    input_ts: PathBuf,
+    local_bin_dir: Option<PathBuf>,
+) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
-        if !is_tool_available("ffmpeg", &["-version"]) {
+        let Some(ffmpeg) = resolve_tool_binary("ffmpeg", local_bin_dir.as_deref()) else {
             return Ok(input_ts);
-        }
+        };
         let desired_mp4 = input_ts.with_extension("mp4");
         let output_mp4 = resolve_non_colliding_path(&desired_mp4);
 
-        let status = Command::new("ffmpeg")
+        let status = Command::new(ffmpeg)
             .args(["-y", "-i"])
             .arg(&input_ts)
             .args(["-c", "copy", "-movflags", "+faststart"])
@@ -124,12 +385,86 @@ pub async fn remux_ts_to_mp4_if_available(input_ts: PathBuf) -> Result<PathBuf> 
         }
     })
     .await
-    .map_err(|e| VayulynError::Io(std::io::Error::other(e)))?
+    .map_err(|e| VayulynError::Io(io::Error::other(e)))?
+}
+
+/// Muxes separate DASH video & audio tracks into one `.mp4` via `ffmpeg -c copy`.
+pub async fn mux_video_and_audio_if_available(
+    video_part: PathBuf,
+    audio_part: PathBuf,
+    final_dest: PathBuf,
+) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        let Some(ffmpeg) = resolve_tool_binary("ffmpeg", None) else {
+            let saved = resolve_non_colliding_path(&final_dest);
+            std::fs::rename(&video_part, &saved)?;
+            let _ = std::fs::remove_file(&audio_part);
+            return Ok(saved);
+        };
+        let target = resolve_non_colliding_path(&final_dest);
+        let status = Command::new(ffmpeg)
+            .args(["-y", "-i"])
+            .arg(&video_part)
+            .args(["-i"])
+            .arg(&audio_part)
+            .args(["-c", "copy", "-movflags", "+faststart"])
+            .arg(&target)
+            .output()?;
+
+        if status.status.success() && target.exists() {
+            let _ = std::fs::remove_file(&video_part);
+            let _ = std::fs::remove_file(&audio_part);
+            Ok(target)
+        } else {
+            let saved = resolve_non_colliding_path(&final_dest);
+            std::fs::rename(&video_part, &saved)?;
+            let _ = std::fs::remove_file(&audio_part);
+            Ok(saved)
+        }
+    })
+    .await
+    .map_err(|e| VayulynError::Io(io::Error::other(e)))?
+}
+
+/// Schedules an OS shutdown with a 60-second grace period (Windows & Linux).
+pub fn schedule_system_shutdown() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("shutdown")
+            .args([
+                "/s",
+                "/t",
+                "60",
+                "/c",
+                "Vayulyn: all queued downloads completed.",
+            ])
+            .spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("shutdown").args(["-h", "+1"]).spawn()?;
+    }
+    Ok(())
+}
+
+/// Cancels a previously scheduled OS shutdown.
+pub fn cancel_system_shutdown() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("shutdown").arg("/a").spawn();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("shutdown").arg("-c").spawn();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
 
     #[test]
     fn classifies_and_auto_sorts_files_by_category() {
@@ -159,6 +494,35 @@ mod tests {
         assert_eq!(moved, dir.join("Archives").join("release.zip"));
         assert!(moved.exists());
         assert!(!src.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_zip_safely_and_blocks_zip_slip() {
+        let dir = std::env::temp_dir().join(format!("vayulyn-zip-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let zip_path = dir.join("bundle.zip");
+
+        {
+            let file = File::create(&zip_path).expect("create zip");
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("hello.txt", opts).expect("start safe");
+            zw.write_all(b"safe-data").expect("write safe");
+            zw.start_file("../../escape.txt", opts)
+                .expect("start traversal");
+            zw.write_all(b"evil").expect("write traversal");
+            zw.finish().expect("finish zip");
+        }
+
+        let extracted_dir = extract_zip_safe_sync(&zip_path).expect("extract zip");
+        assert_eq!(
+            std::fs::read(extracted_dir.join("hello.txt")).expect("read safe"),
+            b"safe-data"
+        );
+        assert!(!dir.join("escape.txt").exists());
+        assert!(!dir.parent().unwrap_or(&dir).join("escape.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

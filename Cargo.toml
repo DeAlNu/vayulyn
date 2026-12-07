@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["DeAlNu <129713355+DeAlNu@users.noreply.github.com>"]
 license = "MIT"
@@ -16,12 +16,14 @@ keywords = ["download-manager", "downloader", "http", "rust", "cross-platform"]
 categories = ["network-programming", "command-line-utilities"]
 
 [workspace.dependencies]
+aes = "0.8"
 blake3 = "1.5"
+cbc = { version = "0.1", features = ["std"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "gzip", "brotli", "deflate", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "gzip", "brotli", "deflate", "http2", "socks"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -31,6 +33,7 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "ti
 tracing = "0.1"
 url = "2.5"
 uuid = { version = "1.11", features = ["v4", "serde"] }
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

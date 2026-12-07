@@ -90,7 +90,12 @@ impl DownloadEngine {
             .read_timeout(Duration::from_secs(config.read_timeout_secs))
             .pool_max_idle_per_host(32)
             .redirect(reqwest::redirect::Policy::limited(10));
-        if !config.use_system_proxy {
+        if let Some(ref proxy_raw) = config.proxy_url {
+            if !proxy_raw.trim().is_empty() {
+                let proxy = reqwest::Proxy::all(proxy_raw.trim())?;
+                builder = builder.proxy(proxy);
+            }
+        } else if !config.use_system_proxy {
             builder = builder.no_proxy();
         }
         let client = builder.build()?;

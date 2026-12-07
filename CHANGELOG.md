@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-07
+
+### Added
+- **Desktop Video Grabber (1,000+ Sites via `yt-dlp`) with 1-Click Auto-Install:**
+  - Dedicated **Video (1,000+ Sites)** tab inside Vayulyn Desktop with quality selector (4K/1080p/720p/Best Audio MP3) and 1-click official `yt-dlp.exe` auto-installer into `%LOCALAPPDATA%\Vayulyn\bin`.
+- **Batch URL Pattern Expander & Smart Clipboard LinkGrabber (`vayulyn-core::batch`):**
+  - Supports IDM-style numeric (`[01..10]`) & alphabetic (`[a..e]`) patterns, messy multi-URL clipboard scraping, and 1-click **Paste URL** routing (auto-detects direct files, video sites, or batch lists).
+- **HLS AES-128 Decryption & MPEG-DASH (`.mpd`) Dual-Track Engine (`vayulyn-core::hls`, `vayulyn-core::dash`):**
+  - RFC 8216 `METHOD=AES-128` CBC/PKCS#7 decryption + DASH `.mpd` video+audio track extraction & lossless `FFmpeg` muxing.
+- **IDM-Style Floating Video Overlay in MV3 Browser Extension:**
+  - `content.js` renders a floating **"Download with Vayulyn"** pill over hovered HTML5 `<video>` players and dispatches directly to Desktop Companion (`/api/v1/enqueue` or `/api/v1/media`).
+- **Post-Download Automation, Queue Scheduler & Custom Headers/SOCKS5 Proxy:**
+  - Zip-Slip safe `.zip` auto-extractor (`extract_zip_safe`), Auto-Sort into category folders, Queue Scheduler (`HH:MM`), Auto-Shutdown PC on queue completion, custom HTTP headers editor, and `http://`/`socks5://` proxy support.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
