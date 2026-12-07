@@ -51,9 +51,8 @@ vayulyn/
 │   ├── desktop/             # (Planned) Tauri v2 app (Windows -> Android -> Linux) + React/TS UI
 │   └── browser-extension/   # (Planned) Manifest V3 extension (Chrome, Edge, Firefox)
 ├── docs/
-│   ├── architecture/        # Technical architecture & design decisions
-│   └── learning-journal/    # Step-by-step engineering & build-in-public guides
-└── .github/                 # CI workflows, issue & PR templates
+│   └── architecture/        # Technical architecture & design decisions
+└── .github/                 # CI/CD & release workflows, issue templates
 ```
 
 Read the full technical design in [ARCHITECTURE.md](ARCHITECTURE.md).

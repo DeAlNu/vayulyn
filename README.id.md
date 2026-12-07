@@ -51,9 +51,8 @@ vayulyn/
 │   ├── desktop/             # (Direncanakan) Aplikasi Tauri v2 (Windows -> Android -> Linux) + UI React/TS
 │   └── browser-extension/   # (Direncanakan) Ekstensi Manifest V3 (Chrome, Edge, Firefox)
 ├── docs/
-│   ├── architecture/        # Desain arsitektur teknis
-│   └── learning-journal/    # Jurnal belajar & panduan hands-on langkah demi langkah
-└── .github/                 # Alur CI otomatis, template Issue & PR
+│   └── architecture/        # Desain arsitektur teknis
+└── .github/                 # Alur CI/CD & rilis otomatis, template Issue
 ```
 
 Detail desain teknis lengkap tersedia di [ARCHITECTURE.md](ARCHITECTURE.md).

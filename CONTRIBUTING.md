@@ -10,7 +10,7 @@ You are welcome to:
 - **Open Issues** for bug reports, edge cases (specific servers/CDNs/protocols), and feature ideas.
 - **Fork** the repository under the terms of the [MIT License](LICENSE) for your own experiments or derivatives.
 
-> Note: During the active foundational phases (Phases 0–2), direct code commits to `main` are authored exclusively by the project maintainer (`DeAlNu`) to keep architecture and learning milestones tightly aligned. Feedback via GitHub Issues and Discussions is always appreciated!
+> Note: During the active pre-1.0 build phases, direct code commits to `main` are authored exclusively by the project maintainer (`DeAlNu`) to ensure rapid iteration and strict architectural consistency. Bug reports, edge-case URLs, and feature suggestions via GitHub Issues are always welcome!
 
 ## Development Standards
 

@@ -1,7 +1,7 @@
 //! Remote resource capability metadata discovered before downloading.
 //!
-//! Guided Hands-On Mission #1 (Phase 1) will connect this data model to a real
-//! async HTTP `HEAD` / partial `GET` probe using `reqwest`.
+//! Captures final resolved URLs, sanitized filenames, byte-range capabilities,
+//! and resume validators (`ETag`, `Last-Modified`) prior to spawning workers.
 
 use crate::sanitizer::sanitize_filename;
 
