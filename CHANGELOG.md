@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-07
+
+### Fixed (Duplicate Video Downloads, Real Process Cancel & No-FFmpeg MP4 Fallback)
+- **Strict Media Deduplication & Concurrency Cap (`lib.rs`):** Added an active-media registry (`dedup_key`) that prevents duplicate `yt-dlp.exe` processes from ever spawning for the same video URL/format and enforces `max_concurrent_downloads` via a Tokio semaphore so playlists queue cleanly instead of launching 10+ parallel processes.
+- **Real Pause / Cancel / Delete for `yt-dlp` Downloads (`MediaCancelHandle`):** Clicking Pause or Delete on any `media-*` download now terminates the entire Windows child process tree (`taskkill /F /T /PID` with `CREATE_NO_WINDOW`) immediately instead of leaving orphan background downloads.
+- **Smart Single-Video vs Playlist Selection (`hooks.rs`, `AddDownloadModal.tsx`):** YouTube Radio/Mix URLs (`list=RD...`) on `/watch?v=` now probe only the single video, `playlist_entries` are deduplicated by URL, and playlists only pre-select the currently watched video (1 item) by default instead of all items.
+- **Automatic Playable Single-File MP4 Fallback Without `FFmpeg`:** When `FFmpeg` is not installed on the host, Vayulyn automatically selects `best[ext=mp4]/best` (combined video + audio) or `m4a` audio instead of leaving unmerged separate `.f401.mp4` and `.f251.webm` files.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added & Fixed (Silent Execution, Pro Telemetry, Partial Downloads & JDownloader-Pro HTML LinkGrabber)

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
   Download,
@@ -111,7 +111,24 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [startBatchNow, setStartBatchNow] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
+
+  const pickDefaultPlaylistSelection = (
+    info: MediaExtractInfo,
+    sourceUrl: string
+  ): Set<string> => {
+    const entries = info.playlist_entries ?? [];
+    if (entries.length === 0) return new Set();
+    // If the user opened a specific video inside a playlist (`/watch?v=VIDEO_ID&list=...`),
+    // only pre-select that 1 video by default so we NEVER accidentally blast 25 videos at once!
+    const match = sourceUrl.match(/[?&]v=([A-Za-z0-9_-]{6,})/);
+    if (match) {
+      const current = entries.find((e) => e.url.includes(match[1]));
+      if (current) return new Set([current.url]);
+    }
+    return new Set([entries[0].url]);
+  };
 
   const applyGrabbed = (links: GrabbedLink[]) => {
     setGrabbedLinks(links);
@@ -138,11 +155,9 @@ export const AddDownloadModal: React.FC<Props> = ({
             .probeMediaYtdlp(initialUrl)
             .then((info) => {
               setMediaInfo(info);
-              if (info.playlist_entries && info.playlist_entries.length > 0) {
-                setSelectedPlaylistUrls(
-                  new Set(info.playlist_entries.map((e) => e.url))
-                );
-              }
+              setSelectedPlaylistUrls(
+                pickDefaultPlaylistSelection(info, initialUrl)
+              );
             })
             .catch((e) => setError(String(e)))
             .finally(() => setProbing(false));
@@ -265,13 +280,9 @@ export const AddDownloadModal: React.FC<Props> = ({
     try {
       const info = await api.probeMediaYtdlp(mediaUrl.trim());
       setMediaInfo(info);
-      if (info.playlist_entries && info.playlist_entries.length > 0) {
-        setSelectedPlaylistUrls(
-          new Set(info.playlist_entries.map((entry) => entry.url))
-        );
-      } else {
-        setSelectedPlaylistUrls(new Set());
-      }
+      setSelectedPlaylistUrls(
+        pickDefaultPlaylistSelection(info, mediaUrl.trim())
+      );
     } catch (err) {
       setError(String(err));
     } finally {
@@ -288,28 +299,40 @@ export const AddDownloadModal: React.FC<Props> = ({
 
   const handleDownloadMedia = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!mediaUrl.trim()) return;
+    if (!mediaUrl.trim() || submitLockRef.current) return;
+    submitLockRef.current = true;
     setError(null);
     setSubmitting(true);
     try {
       const clipRange = buildClipRange();
       const playlist = mediaInfo?.playlist_entries ?? [];
       if (playlist.length > 0 && selectedPlaylistUrls.size > 0) {
-        const chosen = playlist.filter((entry) =>
-          selectedPlaylistUrls.has(entry.url)
-        );
+        const seen = new Set<string>();
+        const chosen = playlist.filter((entry) => {
+          if (!selectedPlaylistUrls.has(entry.url) || seen.has(entry.url)) {
+            return false;
+          }
+          seen.add(entry.url);
+          return true;
+        });
+        let started = 0;
         for (const item of chosen) {
-          await api.downloadMediaYtdlp(
-            item.url,
-            item.title,
-            audioOnly ? null : selectedFormat,
-            audioOnly,
-            clipRange,
-            saveDir.trim() || undefined
-          );
+          try {
+            await api.downloadMediaYtdlp(
+              item.url,
+              item.title,
+              audioOnly ? null : selectedFormat,
+              audioOnly,
+              clipRange,
+              saveDir.trim() || undefined
+            );
+            started += 1;
+          } catch {
+            // Skip duplicates gracefully
+          }
         }
         onNotify(
-          `Started ${chosen.length} selected playlist item(s) in silent background!`
+          `Queued ${started} selected video(s) (max concurrent capped automatically).`
         );
         onClose();
         return;
@@ -329,6 +352,7 @@ export const AddDownloadModal: React.FC<Props> = ({
       onClose();
     } catch (err) {
       setError(String(err));
+      submitLockRef.current = false;
     } finally {
       setSubmitting(false);
     }
@@ -857,8 +881,15 @@ export const AddDownloadModal: React.FC<Props> = ({
                         className="accent-cyan-400"
                       />
                       <Music className="h-3.5 w-3.5 text-cyan-400" />
-                      Extract Audio Only (MP3)
+                      {sidecars?.ffmpeg_available
+                        ? "Extract Audio Only (MP3)"
+                        : "Extract Audio Only (M4A)"}
                     </label>
+                    {sidecars && !sidecars.ffmpeg_available && (
+                      <span className="text-[10px] text-amber-300/90">
+                        Single-file MP4 mode (install FFmpeg for 1080p/4K merge)
+                      </span>
+                    )}
                   </div>
 
                   {!audioOnly && (

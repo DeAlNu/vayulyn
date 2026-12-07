@@ -1,10 +1,13 @@
 //! Post-download automation hooks, Zip-Slip safe archive extractor, system shutdown,
 //! and optional `FFmpeg` / `yt-dlp` sidecar adapters.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
@@ -144,6 +147,64 @@ pub fn hide_console_window(cmd: &mut Command) {
 #[cfg(not(windows))]
 pub fn hide_console_window(_cmd: &mut Command) {}
 
+/// Cooperative cancellation & OS process-tree terminator for streaming `yt-dlp` jobs.
+#[derive(Debug, Clone, Default)]
+pub struct MediaCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    pid: Arc<AtomicU32>,
+}
+
+impl MediaCancelHandle {
+    /// Creates a fresh cancellation handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns whether cancellation has been requested.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Registers the spawned child PID (and kills it immediately if already cancelled).
+    pub fn set_pid(&self, pid: u32) {
+        self.pid.store(pid, Ordering::SeqCst);
+        if self.is_cancelled() {
+            kill_process_tree(pid);
+        }
+    }
+
+    /// Marks the job cancelled and terminates the child process tree immediately.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let pid = self.pid.swap(0, Ordering::SeqCst);
+        if pid > 0 {
+            kill_process_tree(pid);
+        }
+    }
+}
+
+/// Kills a spawned sidecar process and all of its children (e.g., `PyInstaller` onefile `yt-dlp`).
+pub fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        hide_console_window(&mut cmd);
+        let _ = cmd.output();
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("kill");
+        cmd.args(["-9", &pid.to_string()]);
+        let _ = cmd.output();
+    }
+}
+
 /// Resolves a binary either inside `local_bin_dir` (e.g. `%LOCALAPPDATA%\Vayulyn\bin`) or on `PATH`.
 #[must_use]
 pub fn resolve_tool_binary(bin_name: &str, local_bin_dir: Option<&Path>) -> Option<PathBuf> {
@@ -234,7 +295,11 @@ pub async fn probe_ytdlp_media(
             ))
         })?;
 
-        let is_playlist_url = url.contains("list=") || url.contains("/playlist");
+        // Treat explicit `/playlist` URLs or non-auto-mix `list=` URLs as playlists.
+        // Auto-generated YouTube Radio/Mix lists (`list=RD...`) on `/watch?v=` should probe the single video!
+        let is_explicit_playlist = url.contains("/playlist");
+        let has_non_mix_list = url.contains("list=") && !url.contains("list=RD");
+        let is_playlist_url = is_explicit_playlist || has_non_mix_list;
         let mut cmd = Command::new(&bin);
         if is_playlist_url {
             cmd.args(["--dump-single-json", "--flat-playlist", "--no-warnings", &url]);
@@ -324,6 +389,7 @@ pub async fn probe_ytdlp_media(
         formats.reverse();
 
         let mut playlist_entries = Vec::new();
+        let mut seen_entry_urls = HashSet::new();
         if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
             for (idx, item) in entries.iter().enumerate() {
                 let id = item
@@ -352,6 +418,9 @@ pub async fn probe_ytdlp_media(
                         }
                     },
                 );
+                if !seen_entry_urls.insert(entry_url.clone()) {
+                    continue;
+                }
                 let dur = item.get("duration").and_then(serde_json::Value::as_u64);
                 playlist_entries.push(PlaylistEntry {
                     index: idx + 1,
@@ -480,8 +549,9 @@ fn parse_mm_ss(raw: &str) -> Option<u64> {
 }
 
 /// Streams a `yt-dlp` download line-by-line (zero console window!), supporting optional
-/// partial time-range clipping (`clip_range`, e.g., `"00:30-02:15"`), and invokes `on_progress`.
-#[allow(clippy::too_many_arguments)]
+/// partial time-range clipping (`clip_range`, e.g., `"00:30-02:15"`), process-tree cancellation,
+/// and automatic single-stream fallback when `FFmpeg` is not installed.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn download_ytdlp_media_streaming<F>(
     url: String,
     format_spec: Option<String>,
@@ -489,6 +559,7 @@ pub async fn download_ytdlp_media_streaming<F>(
     clip_range: Option<String>,
     save_dir: PathBuf,
     local_bin_dir: Option<PathBuf>,
+    cancel_handle: Option<MediaCancelHandle>,
     mut on_progress: F,
 ) -> Result<PathBuf>
 where
@@ -498,6 +569,16 @@ where
         use std::io::{BufRead, BufReader};
         use std::process::Stdio;
 
+        if cancel_handle
+            .as_ref()
+            .is_some_and(MediaCancelHandle::is_cancelled)
+        {
+            return Err(VayulynError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "media download cancelled",
+            )));
+        }
+
         let bin = resolve_tool_binary("yt-dlp", local_bin_dir.as_deref()).ok_or_else(|| {
             VayulynError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -505,6 +586,19 @@ where
             ))
         })?;
         std::fs::create_dir_all(&save_dir)?;
+
+        let ffmpeg_bin = resolve_tool_binary("ffmpeg", local_bin_dir.as_deref());
+        let has_ffmpeg = ffmpeg_bin.is_some();
+
+        let has_clip = clip_range
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let output_template = if has_clip {
+            "%(title)s [clip].%(ext)s"
+        } else {
+            "%(title)s.%(ext)s"
+        };
 
         let mut cmd = Command::new(bin);
         hide_console_window(&mut cmd);
@@ -518,12 +612,12 @@ where
         .arg(&save_dir)
         .args([
             "-o",
-            "%(title)s.%(ext)s",
+            output_template,
             "--print",
             "after_move:VAYULYN_FINAL:%(filepath)s",
         ]);
 
-        if let Some(ffmpeg) = resolve_tool_binary("ffmpeg", local_bin_dir.as_deref()) {
+        if let Some(ref ffmpeg) = ffmpeg_bin {
             if let Some(parent) = ffmpeg.parent() {
                 if !parent.as_os_str().is_empty() {
                     cmd.arg("--ffmpeg-location").arg(parent);
@@ -542,16 +636,46 @@ where
         }
 
         if audio_only {
-            cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]);
-        } else if let Some(spec) = format_spec.filter(|s| !s.trim().is_empty()) {
-            cmd.args(["-f", &spec]);
+            if has_ffmpeg {
+                cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]);
+            } else {
+                cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio/best"]);
+            }
         } else {
-            cmd.args(["-f", "bestvideo+bestaudio/best"]);
+            let requested = format_spec
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match requested {
+                Some(spec) if spec != "bestvideo+bestaudio/best" => {
+                    cmd.args(["-f", spec]);
+                    if has_ffmpeg && spec.contains('+') {
+                        cmd.args(["--merge-output-format", "mp4"]);
+                    }
+                }
+                _ => {
+                    if has_ffmpeg {
+                        cmd.args([
+                            "-f",
+                            "bestvideo+bestaudio/best",
+                            "--merge-output-format",
+                            "mp4",
+                        ]);
+                    } else {
+                        // Without FFmpeg, pick the best pre-muxed single-file MP4 (video+audio combined)
+                        // so users never end up with unmerged separate video-only & audio-only files!
+                        cmd.args(["-f", "best[ext=mp4]/best"]);
+                    }
+                }
+            }
         }
 
         cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let mut child = cmd.spawn()?;
+        if let Some(ref handle) = cancel_handle {
+            handle.set_pid(child.id());
+        }
         let stdout = child
             .stdout
             .take()
@@ -560,6 +684,12 @@ where
         let mut final_path: Option<PathBuf> = None;
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(std::result::Result::ok) {
+            if cancel_handle
+                .as_ref()
+                .is_some_and(MediaCancelHandle::is_cancelled)
+            {
+                break;
+            }
             if let Some(fp) = line.trim().strip_prefix("VAYULYN_FINAL:") {
                 final_path = Some(PathBuf::from(fp.trim()));
             } else if let Some(prog) = parse_ytdlp_progress_line(&line) {
@@ -571,6 +701,15 @@ where
         }
 
         let output = child.wait_with_output()?;
+        if cancel_handle
+            .as_ref()
+            .is_some_and(MediaCancelHandle::is_cancelled)
+        {
+            return Err(VayulynError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "media download cancelled",
+            )));
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(VayulynError::Io(io::Error::other(format!(

@@ -4,7 +4,7 @@
 
 mod companion;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::Semaphore;
 use vayulyn_core::{
     batch::{
         extract_and_expand_urls, extract_grabbed_links as core_extract_grabbed_links,
@@ -25,7 +26,7 @@ use vayulyn_core::{
     hooks::{
         auto_sort_file, cancel_system_shutdown, detect_sidecars, download_ytdlp_media_streaming,
         extract_zip_safe, hide_console_window, probe_ytdlp_media, remux_ts_to_mp4_if_available,
-        schedule_system_shutdown, MediaExtractInfo, SidecarStatus,
+        schedule_system_shutdown, MediaCancelHandle, MediaExtractInfo, SidecarStatus,
     },
     sanitizer::sanitize_filename,
     DownloadEngine, DownloadEvent, DownloadProgress, DownloadRecord, DownloadRequest,
@@ -101,12 +102,20 @@ struct AutomationFlags {
     shutdown_on_complete: AtomicBool,
 }
 
+struct ActiveMediaJob {
+    dedup_key: String,
+    cancel: MediaCancelHandle,
+}
+
 struct AppState {
     engine: DownloadEngine,
     local_bin_dir: PathBuf,
     settings_path: PathBuf,
     settings_lock: std::sync::Mutex<PersistedSettings>,
     automation: Arc<AutomationFlags>,
+    active_media: Arc<std::sync::Mutex<HashMap<String, ActiveMediaJob>>>,
+    media_semaphore: Arc<Semaphore>,
+    media_seq: AtomicU64,
 }
 
 #[derive(Debug, Serialize)]
@@ -338,7 +347,27 @@ async fn download_stream_url(
 }
 
 #[tauri::command]
-async fn pause_download(state: State<'_, AppState>, download_id: String) -> Result<(), String> {
+async fn pause_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<(), String> {
+    if download_id.starts_with("media-") {
+        if let Ok(mut guard) = state.active_media.lock() {
+            if let Some(job) = guard.remove(&download_id) {
+                job.cancel.cancel();
+            }
+        }
+        let _ = app.emit(
+            "vayulyn://event",
+            DownloadEvent::StateChanged {
+                download_id,
+                status: DownloadStatus::Paused,
+                error_message: None,
+            },
+        );
+        return Ok(());
+    }
     state
         .engine
         .pause(&download_id)
@@ -383,10 +412,20 @@ async fn refresh_download_link(
 
 #[tauri::command]
 async fn delete_download(
+    app: AppHandle,
     state: State<'_, AppState>,
     download_id: String,
     delete_files: bool,
 ) -> Result<(), String> {
+    if download_id.starts_with("media-") {
+        if let Ok(mut guard) = state.active_media.lock() {
+            if let Some(job) = guard.remove(&download_id) {
+                job.cancel.cancel();
+            }
+        }
+        let _ = app.emit("vayulyn://event", DownloadEvent::Removed { download_id });
+        return Ok(());
+    }
     state
         .engine
         .delete_download(&download_id, delete_files)
@@ -563,17 +602,46 @@ fn download_media_ytdlp(
     clip_range: Option<String>,
     save_dir: Option<String>,
 ) -> Result<String, String> {
-    let dir = save_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
-    let local_bin = state.local_bin_dir.clone();
+    let normalized_url = url.trim().to_string();
+    let dedup_key = format!(
+        "{}|{}|{}|{}",
+        normalized_url,
+        format_spec.as_deref().unwrap_or("").trim(),
+        audio_only,
+        clip_range.as_deref().unwrap_or("").trim()
+    );
 
+    let seq = state.media_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let dl_id = format!(
-        "media-{}",
+        "media-{}-{seq}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis())
     );
+    let cancel_handle = MediaCancelHandle::new();
+
+    // Hard deduplication: never spawn duplicate yt-dlp processes for the exact same media!
+    {
+        let mut guard = state
+            .active_media
+            .lock()
+            .map_err(|_| "active media registry lock poisoned".to_string())?;
+        if guard.values().any(|j| j.dedup_key == dedup_key) {
+            return Err("This video is already downloading or queued.".to_string());
+        }
+        guard.insert(
+            dl_id.clone(),
+            ActiveMediaJob {
+                dedup_key,
+                cancel: cancel_handle.clone(),
+            },
+        );
+    }
+
+    let dir = save_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
+    let local_bin = state.local_bin_dir.clone();
     let display_ext = if audio_only { "mp3" } else { "mp4" };
     let clip_suffix = clip_range
         .as_deref()
@@ -592,9 +660,9 @@ fn download_media_ytdlp(
 
     let initial_rec = DownloadRecord {
         id: dl_id.clone(),
-        url: url.clone(),
-        final_url: url.clone(),
-        referrer_page_url: Some(url.clone()),
+        url: normalized_url.clone(),
+        final_url: normalized_url.clone(),
+        referrer_page_url: Some(normalized_url.clone()),
         save_dir: dir.clone(),
         filename: safe_title,
         part_path: initial_path.clone(),
@@ -609,7 +677,7 @@ fn download_media_ytdlp(
         } else {
             "video/mp4".to_string()
         }),
-        status: DownloadStatus::Downloading,
+        status: DownloadStatus::Queued,
         error_message: None,
         headers: BTreeMap::new(),
         max_connections: 1,
@@ -628,19 +696,42 @@ fn download_media_ytdlp(
     );
 
     let emit_id = dl_id.clone();
+    let active_media = Arc::clone(&state.active_media);
+    let media_sem = Arc::clone(&state.media_semaphore);
     tauri::async_runtime::spawn(async move {
+        let Ok(_permit) = media_sem.acquire_owned().await else {
+            return;
+        };
+
+        if cancel_handle.is_cancelled() {
+            if let Ok(mut guard) = active_media.lock() {
+                guard.remove(&emit_id);
+            }
+            return;
+        }
+
+        let _ = app.emit(
+            "vayulyn://event",
+            DownloadEvent::StateChanged {
+                download_id: emit_id.clone(),
+                status: DownloadStatus::Downloading,
+                error_message: None,
+            },
+        );
+
         let app_prog = app.clone();
         let prog_id = emit_id.clone();
         let started = Instant::now();
         let peak_speed = Arc::new(AtomicU64::new(0));
         let peak_ref = Arc::clone(&peak_speed);
         let result = download_ytdlp_media_streaming(
-            url,
+            normalized_url,
             format_spec,
             audio_only,
             clip_range,
             dir,
             Some(local_bin),
+            Some(cancel_handle.clone()),
             move |p| {
                 #[allow(
                     clippy::cast_possible_truncation,
@@ -682,6 +773,14 @@ fn download_media_ytdlp(
             },
         )
         .await;
+
+        if let Ok(mut guard) = active_media.lock() {
+            guard.remove(&emit_id);
+        }
+
+        if cancel_handle.is_cancelled() {
+            return;
+        }
 
         match result {
             Ok(final_path) => {
@@ -863,6 +962,7 @@ fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PersistedSettings) {
 pub fn run() {
     let (cfg, local_bin_dir, settings_path, persisted) = default_paths();
     let default_dir = cfg.default_download_dir.clone();
+    let max_media_concurrent = cfg.max_concurrent_downloads.clamp(1, 16);
     let engine = DownloadEngine::new(cfg).expect("failed to initialize Vayulyn core engine");
     let automation = Arc::new(AutomationFlags {
         auto_sort: AtomicBool::new(persisted.auto_sort),
@@ -881,6 +981,9 @@ pub fn run() {
             settings_path,
             settings_lock: std::sync::Mutex::new(persisted),
             automation,
+            active_media: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            media_semaphore: Arc::new(Semaphore::new(max_media_concurrent)),
+            media_seq: AtomicU64::new(0),
         })
         .setup(move |app| {
             let _ = setup_tray(app.handle());
