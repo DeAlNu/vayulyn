@@ -108,6 +108,7 @@ export interface EngineInfo {
   auto_sort: boolean;
   auto_extract_zip: boolean;
   shutdown_on_complete: boolean;
+  proxy_url?: string | null;
 }
 
 export interface SidecarStatus {

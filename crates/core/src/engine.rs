@@ -444,8 +444,9 @@ impl DownloadEngine {
 
         let planner = Arc::new(Mutex::new(planner));
         let max_conns = rec.max_connections.max(1);
-        let initial_conns = max_conns.min(4);
-        let aimd = Arc::new(AimdController::new(initial_conns, max_conns));
+        // Start directly at requested concurrency (IDM-grade ramp-up); AIMD still
+        // halves concurrency immediately on HTTP 429/503 backpressure.
+        let aimd = Arc::new(AimdController::new(max_conns, max_conns));
         let bytes_since_tick = Arc::new(AtomicU64::new(0));
         let base_headers = Arc::new(build_header_map(&rec.headers));
         let url = Arc::new(rec.final_url.clone());
@@ -606,9 +607,13 @@ impl DownloadEngine {
                     }));
 
                 if last_checkpoint.elapsed() >= Duration::from_secs(1) {
-                    let _ = self
-                        .store
-                        .save_segments(&rec.id, &segments_snapshot, downloaded);
+                    let store_bg = self.store.clone();
+                    let id_bg = rec.id.clone();
+                    let segs_bg = segments_snapshot;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        store_bg.save_segments(&id_bg, &segs_bg, downloaded)
+                    })
+                    .await;
                     rec.downloaded_bytes = downloaded;
                     last_checkpoint = Instant::now();
                 }
@@ -792,6 +797,9 @@ struct SegmentWorkerCtx {
     max_retries: u32,
 }
 
+/// 256 KiB per-worker write-coalescing buffer drastically cuts OS write syscalls & threadpool hops.
+const WRITE_COALESCE_BYTES: usize = 256 * 1024;
+
 #[allow(clippy::too_many_lines)]
 async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()> {
     let mut attempt = 0u32;
@@ -891,13 +899,19 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
 
         let mut stream = resp.bytes_stream();
         let mut transient_err: Option<String> = None;
+        let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES + 64 * 1024);
 
         while let Some(chunk_res) = stream.next().await {
-            if *ctx.ctrl_rx.borrow() == ControlSignal::Pause {
-                return Err(VayulynError::Paused);
-            }
-            if *ctx.ctrl_rx.borrow() == ControlSignal::Cancel {
-                return Err(VayulynError::Cancelled);
+            if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
+                // Flush any buffered bytes cleanly before pausing so zero downloaded data is wasted.
+                if !write_buf.is_empty() {
+                    let _ = flush_coalesced_buffer(&ctx, segment_id, &mut write_buf).await;
+                }
+                return Err(if *ctx.ctrl_rx.borrow() == ControlSignal::Pause {
+                    VayulynError::Paused
+                } else {
+                    VayulynError::Cancelled
+                });
             }
 
             let chunk = match chunk_res {
@@ -912,47 +926,34 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
                 continue;
             }
 
-            // Reserve exact byte range before releasing lock so dynamic bisection can never overlap.
-            let reservation = {
-                let mut guard = ctx.planner.lock().await;
-                guard.reserve_write(segment_id, chunk.len() as u64)
+            ctx.global_limiter.acquire(chunk.len()).await;
+            ctx.per_dl_limiter.acquire(chunk.len()).await;
+            write_buf.extend_from_slice(&chunk);
+
+            // Check if buffer reached 256 KiB threshold or covers remaining segment bytes.
+            let should_flush = if write_buf.len() >= WRITE_COALESCE_BYTES {
+                true
+            } else {
+                let guard = ctx.planner.lock().await;
+                guard
+                    .get(segment_id)
+                    .is_none_or(|s| (write_buf.len() as u64) >= s.remaining_unreserved())
             };
 
-            let Some((write_offset, take_u64)) = reservation else {
-                // Another worker dynamically stole the remainder of this segment; we are done!
+            if should_flush {
+                let completed = flush_coalesced_buffer(&ctx, segment_id, &mut write_buf).await?;
+                attempt = 0;
+                if completed {
+                    return Ok(());
+                }
+            }
+        }
+
+        // Flush any trailing bytes left in the coalescing buffer before EOF/retry check.
+        if !write_buf.is_empty() {
+            let completed = flush_coalesced_buffer(&ctx, segment_id, &mut write_buf).await?;
+            if completed {
                 return Ok(());
-            };
-
-            #[allow(clippy::cast_possible_truncation)]
-            let take = take_u64 as usize;
-
-            ctx.global_limiter.acquire(take).await;
-            ctx.per_dl_limiter.acquire(take).await;
-
-            match ctx
-                .writer
-                .write_all_at(write_offset, chunk[..take].to_vec())
-                .await
-            {
-                Ok(()) => {
-                    let mut guard = ctx.planner.lock().await;
-                    guard.commit_write(segment_id, take_u64);
-                    ctx.bytes_counter.fetch_add(take_u64, Ordering::Relaxed);
-                    // Reset retry counter whenever forward progress succeeds.
-                    attempt = 0;
-
-                    if guard
-                        .get(segment_id)
-                        .is_none_or(|s| s.remaining_bytes() == 0)
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(io_err) => {
-                    let mut guard = ctx.planner.lock().await;
-                    guard.rollback_write(segment_id, take_u64);
-                    return Err(io_err);
-                }
             }
         }
 
@@ -976,6 +977,53 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
         }
 
         tokio::time::sleep(backoff_duration(attempt, None)).await;
+    }
+}
+
+/// Atomically reserves the exact unreserved byte range, writes the coalesced buffer
+/// in one OS write call, and returns `true` when the segment is complete.
+async fn flush_coalesced_buffer(
+    ctx: &SegmentWorkerCtx,
+    segment_id: u32,
+    write_buf: &mut Vec<u8>,
+) -> Result<bool> {
+    let data_to_flush = std::mem::take(write_buf);
+    if data_to_flush.is_empty() {
+        return Ok(false);
+    }
+
+    let reservation = {
+        let mut guard = ctx.planner.lock().await;
+        guard.reserve_write(segment_id, data_to_flush.len() as u64)
+    };
+
+    let Some((write_offset, take_u64)) = reservation else {
+        // Another worker dynamically stole the remainder of this segment; we are done!
+        return Ok(true);
+    };
+
+    #[allow(clippy::cast_possible_truncation)]
+    let take = take_u64 as usize;
+    let payload = if take == data_to_flush.len() {
+        data_to_flush
+    } else {
+        data_to_flush[..take].to_vec()
+    };
+
+    match ctx.writer.write_all_at(write_offset, payload).await {
+        Ok(()) => {
+            let mut guard = ctx.planner.lock().await;
+            guard.commit_write(segment_id, take_u64);
+            ctx.bytes_counter.fetch_add(take_u64, Ordering::Relaxed);
+            Ok(guard
+                .get(segment_id)
+                .is_none_or(|s| s.remaining_bytes() == 0))
+        }
+        Err(io_err) => {
+            let mut guard = ctx.planner.lock().await;
+            guard.rollback_write(segment_id, take_u64);
+            Err(io_err)
+        }
     }
 }
 

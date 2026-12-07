@@ -318,13 +318,15 @@ export default function App() {
     autoSort: boolean;
     autoExtractZip: boolean;
     shutdownOnComplete: boolean;
+    proxyUrl: string | null;
     scheduledTime: string;
   }) => {
     await api.setGlobalSpeedLimit(opts.limitBps);
     await api.setAutomationFlags(
       opts.autoSort,
       opts.autoExtractZip,
-      opts.shutdownOnComplete
+      opts.shutdownOnComplete,
+      opts.proxyUrl
     );
     setScheduledTime(opts.scheduledTime);
     setEngineInfo((prev) =>
@@ -335,10 +337,11 @@ export default function App() {
             auto_sort: opts.autoSort,
             auto_extract_zip: opts.autoExtractZip,
             shutdown_on_complete: opts.shutdownOnComplete,
+            proxy_url: opts.proxyUrl,
           }
         : prev
     );
-    notify("Engine settings updated.");
+    notify("Engine settings saved to settings.json.");
   };
 
   const handleExtractZip = async (path: string) => {
@@ -832,6 +835,7 @@ export default function App() {
           autoSort={engineInfo?.auto_sort ?? false}
           autoExtractZip={engineInfo?.auto_extract_zip ?? false}
           shutdownOnComplete={engineInfo?.shutdown_on_complete ?? false}
+          proxyUrl={engineInfo?.proxy_url ?? ""}
           scheduledTime={scheduledTime}
           onChangeLocale={setLocale}
           onToggleDark={setDarkMode}

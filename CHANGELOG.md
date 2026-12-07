@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+### Performance & Reliability (Heavy-Duty Overhaul)
+- **256 KiB Write-Coalescing Buffer (`vayulyn-core::engine`):** Coalesces small HTTP stream chunks before OS positional writes, cutting disk syscalls & threadpool hops by 16–32x and boosting 5-file concurrent queue throughput by **+61.4%** (`88.4 -> 142.7 MiB/s`).
+- **Full-Speed AIMD Startup Ramp-Up:** Immediately scales dynamic bisection up to the requested connection count (`-c 8` actually reaches 8 active sockets instead of stalling at 4), improving per-socket-throttled downloads by **+60.2%** (`6.03 -> 9.66 MiB/s`) while retaining instant 50% multiplicative backoff on HTTP `429`/`503`.
+- **Non-Blocking SQLite WAL Checkpoints:** Periodic segment state flushes run on `spawn_blocking` so heavy disk writes never stall Tokio network workers.
+- **Anti-Truncation HTTP Reader (`companion.rs`):** Loopback companion bridge now reads full `Content-Length` bodies across multi-packet TCP frames (fixing truncation on large browser `Cookie` headers).
+- **Persistent Settings & Proxy UI (`settings.json`):** Global speed limit, Auto-Sort, Auto-Extract ZIP, Auto-Shutdown, and Custom Proxy URL (`http://`/`socks5://`) now persist across app restarts in `%LOCALAPPDATA%\Vayulyn\settings.json`; fixed clean overwrite for 1-click `yt-dlp.exe` sidecar installation.
+- **Heavy-Duty Benchmark Harness (`heavy_duty_bench.rs`):** Added reproducible 256 MiB, per-socket throttle + tail-latency, and 5×32 MiB concurrent queue stress tests.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

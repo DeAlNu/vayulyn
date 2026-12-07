@@ -55,12 +55,14 @@ export const api = {
   setAutomationFlags: (
     autoSort: boolean,
     autoExtractZip: boolean,
-    shutdownOnComplete: boolean
+    shutdownOnComplete: boolean,
+    proxyUrl: string | null
   ) =>
     invoke<void>("set_automation_flags", {
       autoSort,
       autoExtractZip,
       shutdownOnComplete,
+      proxyUrl,
     }),
   getSidecarStatus: () => invoke<SidecarStatus>("get_sidecar_status"),
   installYtdlpSidecar: () => invoke<SidecarStatus>("install_ytdlp_sidecar"),

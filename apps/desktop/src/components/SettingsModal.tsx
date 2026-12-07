@@ -11,6 +11,7 @@ interface Props {
   autoSort: boolean;
   autoExtractZip: boolean;
   shutdownOnComplete: boolean;
+  proxyUrl: string;
   scheduledTime: string;
   onChangeLocale: (loc: Locale) => void;
   onToggleDark: (dark: boolean) => void;
@@ -19,6 +20,7 @@ interface Props {
     autoSort: boolean;
     autoExtractZip: boolean;
     shutdownOnComplete: boolean;
+    proxyUrl: string | null;
     scheduledTime: string;
   }) => Promise<void>;
   onClose: () => void;
@@ -31,6 +33,7 @@ export const SettingsModal: React.FC<Props> = ({
   autoSort: initAutoSort,
   autoExtractZip: initAutoExtract,
   shutdownOnComplete: initShutdown,
+  proxyUrl: initProxyUrl,
   scheduledTime: initScheduledTime,
   onChangeLocale,
   onToggleDark,
@@ -44,6 +47,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [autoSort, setAutoSort] = useState(initAutoSort);
   const [autoExtractZip, setAutoExtractZip] = useState(initAutoExtract);
   const [shutdownOnComplete, setShutdownOnComplete] = useState(initShutdown);
+  const [proxyUrl, setProxyUrl] = useState(initProxyUrl);
   const [scheduledTime, setScheduledTime] = useState(initScheduledTime);
   const [sidecars, setSidecars] = useState<SidecarStatus | null>(null);
   const [installing, setInstalling] = useState(false);
@@ -71,6 +75,7 @@ export const SettingsModal: React.FC<Props> = ({
       autoSort,
       autoExtractZip,
       shutdownOnComplete,
+      proxyUrl: proxyUrl.trim() || null,
       scheduledTime,
     });
     onClose();
@@ -122,6 +127,19 @@ export const SettingsModal: React.FC<Props> = ({
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="mb-1 block text-xs font-medium text-slate-300">
+              Custom Proxy URL (optional: `http://` or `socks5://`, applied on next launch)
+            </label>
+            <input
+              type="text"
+              value={proxyUrl}
+              onChange={(e) => setProxyUrl(e.target.value)}
+              placeholder="socks5://127.0.0.1:1080"
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+            />
           </div>
 
           <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs">

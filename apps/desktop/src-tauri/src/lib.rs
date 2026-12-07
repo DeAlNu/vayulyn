@@ -27,6 +27,15 @@ use vayulyn_core::{
     ExpectedChecksum, ProbeMetadata, Segment,
 };
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedSettings {
+    global_speed_limit_bps: Option<u64>,
+    auto_sort: bool,
+    auto_extract_zip: bool,
+    shutdown_on_complete: bool,
+    proxy_url: Option<String>,
+}
+
 struct AutomationFlags {
     auto_sort: AtomicBool,
     auto_extract_zip: AtomicBool,
@@ -36,6 +45,8 @@ struct AutomationFlags {
 struct AppState {
     engine: DownloadEngine,
     local_bin_dir: PathBuf,
+    settings_path: PathBuf,
+    settings_lock: std::sync::Mutex<PersistedSettings>,
     automation: Arc<AutomationFlags>,
 }
 
@@ -49,6 +60,7 @@ struct EngineInfo {
     auto_sort: bool,
     auto_extract_zip: bool,
     shutdown_on_complete: bool,
+    proxy_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,11 +79,16 @@ struct AddDownloadPayload {
 #[tauri::command]
 fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
     let cfg = state.engine.config();
+    let persisted = state
+        .settings_lock
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     EngineInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         default_download_dir: cfg.default_download_dir.to_string_lossy().into_owned(),
         database_path: cfg.database_path.to_string_lossy().into_owned(),
-        global_speed_limit_bps: cfg.global_speed_limit_bps,
+        global_speed_limit_bps: persisted.global_speed_limit_bps,
         default_max_connections: cfg.default_max_connections,
         auto_sort: state.automation.auto_sort.load(Ordering::Relaxed),
         auto_extract_zip: state.automation.auto_extract_zip.load(Ordering::Relaxed),
@@ -79,6 +96,7 @@ fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
             .automation
             .shutdown_on_complete
             .load(Ordering::Relaxed),
+        proxy_url: persisted.proxy_url,
     }
 }
 
@@ -266,6 +284,10 @@ async fn delete_download(
 #[tauri::command]
 fn set_global_speed_limit(state: State<'_, AppState>, limit_bps: Option<u64>) {
     state.engine.set_global_speed_limit(limit_bps);
+    if let Ok(mut guard) = state.settings_lock.lock() {
+        guard.global_speed_limit_bps = limit_bps;
+        save_persisted_settings(&state.settings_path, &guard);
+    }
 }
 
 #[tauri::command]
@@ -274,6 +296,7 @@ fn set_automation_flags(
     auto_sort: bool,
     auto_extract_zip: bool,
     shutdown_on_complete: bool,
+    proxy_url: Option<String>,
 ) {
     state
         .automation
@@ -289,6 +312,13 @@ fn set_automation_flags(
         .store(shutdown_on_complete, Ordering::Relaxed);
     if !shutdown_on_complete {
         let _ = cancel_system_shutdown();
+    }
+    if let Ok(mut guard) = state.settings_lock.lock() {
+        guard.auto_sort = auto_sort;
+        guard.auto_extract_zip = auto_extract_zip;
+        guard.shutdown_on_complete = shutdown_on_complete;
+        guard.proxy_url = proxy_url.filter(|s| !s.trim().is_empty());
+        save_persisted_settings(&state.settings_path, &guard);
     }
 }
 
@@ -309,6 +339,11 @@ async fn install_ytdlp_sidecar(state: State<'_, AppState>) -> Result<SidecarStat
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
         "yt-dlp",
     );
+
+    let target_bin = state.local_bin_dir.join(fname);
+    if target_bin.exists() {
+        let _ = std::fs::remove_file(&target_bin);
+    }
 
     let mut req = DownloadRequest::new(url);
     req.save_dir = Some(state.local_bin_dir.clone());
@@ -460,7 +495,23 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn default_paths() -> (EngineConfig, PathBuf) {
+fn load_persisted_settings(path: &std::path::Path) -> PersistedSettings {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_persisted_settings(path: &std::path::Path, settings: &PersistedSettings) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PersistedSettings) {
     let download_dir = dirs::download_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Vayulyn");
@@ -468,24 +519,28 @@ fn default_paths() -> (EngineConfig, PathBuf) {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Vayulyn");
     let bin_dir = data_dir.join("bin");
+    let settings_path = data_dir.join("settings.json");
+    let persisted = load_persisted_settings(&settings_path);
 
     let cfg = EngineConfig {
         default_download_dir: download_dir,
         database_path: data_dir.join("vayulyn.db"),
+        global_speed_limit_bps: persisted.global_speed_limit_bps,
+        proxy_url: persisted.proxy_url.clone(),
         ..EngineConfig::default()
     };
-    (cfg, bin_dir)
+    (cfg, bin_dir, settings_path, persisted)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (cfg, local_bin_dir) = default_paths();
+    let (cfg, local_bin_dir, settings_path, persisted) = default_paths();
     let default_dir = cfg.default_download_dir.clone();
     let engine = DownloadEngine::new(cfg).expect("failed to initialize Vayulyn core engine");
     let automation = Arc::new(AutomationFlags {
-        auto_sort: AtomicBool::new(false),
-        auto_extract_zip: AtomicBool::new(false),
-        shutdown_on_complete: AtomicBool::new(false),
+        auto_sort: AtomicBool::new(persisted.auto_sort),
+        auto_extract_zip: AtomicBool::new(persisted.auto_extract_zip),
+        shutdown_on_complete: AtomicBool::new(persisted.shutdown_on_complete),
     });
 
     let event_engine = engine.clone();
@@ -496,6 +551,8 @@ pub fn run() {
         .manage(AppState {
             engine,
             local_bin_dir,
+            settings_path,
+            settings_lock: std::sync::Mutex::new(persisted),
             automation,
         })
         .setup(move |app| {
