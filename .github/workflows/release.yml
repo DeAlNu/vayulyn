@@ -77,28 +77,57 @@ jobs:
           generate_release_notes: true
           files: release-assets/*
 
-  release-linux-cli:
-    name: Build Linux CLI
+  release-linux:
+    name: Build Linux Desktop (.deb, .AppImage) & CLI
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo workspace
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            apps/desktop/src-tauri
 
-      - name: Build vayulyn-cli (Linux x64)
+      - name: Build vayulyn-cli & native-host (Linux x64)
         run: |
-          cargo build --release -p vayulyn-cli
+          cargo build --release -p vayulyn-cli -p vayulyn-native-host
           mkdir -p release-assets
-          tar -czf release-assets/vayulyn-cli-linux-x64.tar.gz -C target/release vayulyn -C ../.. LICENSE README.md
-          (cd release-assets && sha256sum vayulyn-cli-linux-x64.tar.gz > SHA256SUMS-linux-cli.txt)
+          tar -czf release-assets/vayulyn-cli-linux-x64.tar.gz -C target/release vayulyn vayulyn-native-host -C ../.. LICENSE README.md
 
-      - name: Upload Linux CLI assets to GitHub Release
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Build Vayulyn Linux Desktop (.deb & .AppImage)
+        working-directory: apps/desktop
+        run: npm run tauri build -- --bundles deb,appimage
+
+      - name: Collect Linux artifacts & SHA256SUMS
+        run: |
+          find apps/desktop/src-tauri/target/release/bundle -type f \( -name "*.deb" -o -name "*.AppImage" \) -exec cp {} release-assets/ \;
+          (cd release-assets && sha256sum * > SHA256SUMS-linux.txt)
+          ls -la release-assets/
+
+      - name: Upload Linux assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

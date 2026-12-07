@@ -13,6 +13,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use vayulyn_core::{
+    hooks::{detect_sidecars, SidecarStatus},
     DownloadEngine, DownloadRecord, DownloadRequest, EngineConfig, ExpectedChecksum, ProbeMetadata,
     Segment,
 };
@@ -150,6 +151,11 @@ async fn delete_download(
         .delete_download(&download_id, delete_files)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_sidecar_status() -> SidecarStatus {
+    detect_sidecars()
 }
 
 #[tauri::command]
@@ -302,6 +308,7 @@ pub fn run() {
             refresh_download_link,
             delete_download,
             set_global_speed_limit,
+            get_sidecar_status,
             open_file_in_os,
             reveal_in_explorer,
         ])

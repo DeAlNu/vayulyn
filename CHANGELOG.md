@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-07
+
+### Added
+- **Multi-Mirror Failover Engine (`vayulyn-core::mirror` & `vayulyn mirror` CLI):**
+  - Concurrently probes candidate mirror URLs, ranks healthy range-capable mirrors by latency, and automatically fails over on `5xx`/dead mirrors (verified by E2E failover test).
+- **Post-Download Automation Hooks & Sidecar Adapters (`vayulyn-core::hooks`):**
+  - Automatic category-based folder sorting (`Videos`, `Audio`, `Archives`, `Programs`, `Documents`, `Images`).
+  - Automatic `FFmpeg` / `yt-dlp` host detection and lossless `.ts -> .mp4` (`ffmpeg -c copy -movflags +faststart`) remuxing after HLS downloads.
+- **Linux Desktop Release Matrix & Scoop Manifest:**
+  - `.github/workflows/release.yml` now builds **Linux `.deb` & `.AppImage`** alongside **Windows `.msi` & NSIS `.exe`**, **Browser Extension MV3 `.zip`**, and **Windows/Linux CLI + Native Host**.
+  - Added `packaging/scoop/vayulyn.json` package manifest.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

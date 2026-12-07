@@ -85,6 +85,18 @@ enum Commands {
         #[arg(short = 'H', long = "header")]
         headers: Vec<String>,
     },
+    /// Download a file across multiple candidate mirror URLs with automatic failover.
+    Mirror {
+        /// Two or more mirror URLs pointing to the same file.
+        #[arg(required = true)]
+        urls: Vec<String>,
+        /// Output directory (defaults to current directory).
+        #[arg(short = 'o', long = "out-dir", default_value = ".")]
+        out_dir: PathBuf,
+        /// Maximum parallel connections (default: 8).
+        #[arg(short = 'c', long = "connections", default_value_t = 8)]
+        connections: usize,
+    },
     /// Compute or verify a local file's cryptographic checksum.
     Verify {
         /// Path to the local file.
@@ -241,7 +253,20 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 connections,
             )
             .await?;
-            println!("Completed HLS stream: {}", saved.display());
+            let final_media = vayulyn_core::hooks::remux_ts_to_mp4_if_available(saved).await?;
+            println!("Completed HLS stream: {}", final_media.display());
+        }
+        Commands::Mirror {
+            urls,
+            out_dir,
+            connections,
+        } => {
+            let mut req = DownloadRequest::new(urls.first().cloned().unwrap_or_default());
+            req.save_dir = Some(out_dir);
+            req.max_connections = Some(connections.max(1));
+            println!("Ranking {} candidate mirrors...", urls.len());
+            let done = vayulyn_core::mirror::download_with_mirrors(&engine, &urls, req).await?;
+            println!("Completed via mirror: {}", done.final_path.display());
         }
         Commands::Verify {
             file,

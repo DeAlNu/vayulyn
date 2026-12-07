@@ -673,3 +673,49 @@ async fn e2e_hls_master_to_media_parallel_segments_matches_sha256() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_multi_mirror_failover_selects_healthy_mirror_and_matches_sha256() {
+    let healthy_behavior = MockBehavior::standard(256 * 1024);
+    let expected_sha = healthy_behavior.sha256_hex();
+    let good_base = spawn_mock_server(healthy_behavior).await;
+
+    // Spin up a dead mirror that immediately responds 503 Service Unavailable.
+    let dead_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dead mirror");
+    let dead_addr = dead_listener.local_addr().expect("dead addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = dead_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("mirror");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let mirrors = vec![
+        format!("http://{dead_addr}/release.iso"),
+        format!("{good_base}/release.iso"),
+    ];
+    let done = vayulyn_core::mirror::download_with_mirrors(
+        &engine,
+        &mirrors,
+        DownloadRequest::new(&mirrors[0]),
+    )
+    .await
+    .expect("mirror failover should succeed via healthy mirror");
+
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
