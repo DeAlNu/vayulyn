@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- **HLS (`.m3u8`) Adaptive Stream Engine (`vayulyn-core::hls` & `vayulyn hls` CLI):**
+  - Parses both Master Playlists (`#EXT-X-STREAM-INF`, automatic highest-bandwidth selection) and Media Playlists (`#EXTINF`, `#EXT-X-MAP`, RFC 3986 relative URI resolution).
+  - Parallel segment fetcher with retry recovery, atomic part-file finalization, and E2E SHA-256 verification test.
+- **Manifest V3 Browser Extension (`apps/browser-extension`):**
+  - Context-aware download interception (filters out tiny assets and OS/browser auto-updaters) with full session Cookie, `Referer`, and `User-Agent` bridging.
+  - Real-time per-tab HLS (`.m3u8`) & DASH (`.mpd`) media stream sniffer with 1-click Grab popup and right-click *"Download with Vayulyn"* menu.
+- **Native Messaging Host (`crates/native-host`) & Desktop Companion Bridge:**
+  - Lightweight `stdio` Native Messaging bridge (`u32 LE` binary framing + 1 MiB guard) and loopback-only (`127.0.0.1:47892`) companion bridge inside Vayulyn Desktop.
+- Release pipeline now bundles `vayulyn-native-host.exe` and `vayulyn-browser-extension-mv3.zip` alongside Windows Desktop installers.
+
 ## [0.1.0] - 2026-12-07
 
 ### Added

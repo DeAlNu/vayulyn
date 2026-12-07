@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod companion;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -273,11 +275,13 @@ pub fn run() {
     let engine = DownloadEngine::new(default_engine_config())
         .expect("failed to initialize Vayulyn core download engine");
     let event_engine = engine.clone();
+    let companion_engine = engine.clone();
 
     tauri::Builder::default()
         .manage(AppState { engine })
         .setup(move |app| {
             let _ = setup_tray(app.handle());
+            companion::spawn_companion_bridge(companion_engine);
             let app_handle = app.handle().clone();
             let mut rx = event_engine.subscribe();
             tauri::async_runtime::spawn(async move {

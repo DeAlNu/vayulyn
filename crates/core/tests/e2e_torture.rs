@@ -580,3 +580,96 @@ async fn e2e_checksum_mismatch_keeps_part_unfinalized_and_fails() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_hls_master_to_media_parallel_segments_matches_sha256() {
+    let seg_data: Vec<Vec<u8>> = (0..6)
+        .map(|i| vec![u8::try_from(i + 10).expect("u8"); 16 * 1024])
+        .collect();
+    let mut expected_concat = Vec::new();
+    for s in &seg_data {
+        expected_concat.extend_from_slice(s);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&expected_concat);
+    let expected_sha = hex::encode(hasher.finalize());
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hls mock");
+    let addr = listener.local_addr().expect("addr");
+    let segs_arc = Arc::new(seg_data);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let segs = Arc::clone(&segs_arc);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                let first = String::from_utf8_lossy(&buf[..n]);
+                let path = first
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+
+                let (ctype, body): (&str, Vec<u8>) = match path {
+                    "/master.m3u8" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=4000000\nhigh/index.m3u8\n".to_vec(),
+                    ),
+                    "/high/index.m3u8" => (
+                        "application/vnd.apple.mpegurl",
+                        b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\ns0.ts\n#EXTINF:4.0,\ns1.ts\n#EXTINF:4.0,\ns2.ts\n#EXTINF:4.0,\ns3.ts\n#EXTINF:4.0,\ns4.ts\n#EXTINF:4.0,\ns5.ts\n#EXT-X-ENDLIST\n".to_vec(),
+                    ),
+                    p if p.starts_with("/high/s")
+                        && std::path::Path::new(p)
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts")) =>
+                    {
+                        let idx = p
+                            .trim_start_matches("/high/s")
+                            .trim_end_matches(".ts")
+                            .parse::<usize>()
+                            .unwrap_or(0);
+                        ("video/mp2t", segs[idx].clone())
+                    }
+                    _ => ("text/plain", b"not found".to_vec()),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            });
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("vayulyn-hls-{}", uuid::Uuid::new_v4()));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("hls client");
+
+    let saved = vayulyn_core::hls::download_hls_stream(
+        &client,
+        &format!("http://{addr}/master.m3u8"),
+        &std::collections::BTreeMap::new(),
+        &dir,
+        "stream_1080p.ts",
+        4,
+    )
+    .await
+    .expect("hls download should succeed");
+
+    let actual_sha = compute_file_checksum(&saved, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

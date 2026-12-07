@@ -1669,16 +1669,17 @@ dependencies = [
 
 [[package]]
 name = "vayulyn-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
+ "reqwest",
  "tokio",
  "vayulyn-core",
 ]
 
 [[package]]
 name = "vayulyn-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -1694,6 +1695,15 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "vayulyn-native-host"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

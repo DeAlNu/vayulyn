@@ -66,7 +66,7 @@ Detail desain teknis lengkap tersedia di [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] **M0 — Fondasi:** Monorepo workspace, *security-first filename sanitizer*, dokumentasi dwibahasa (EN/ID), dan pipeline CI.
 - [x] **M1 — Production Core Engine (`v0.1.0`):** Engine asinkron HTTP/1.1–2 (`tokio` + `reqwest`), *Dynamic Bisection* bebas *race-condition*, *Zero-Assembly `.vayulyn.part` writer*, *crash-safe resume* SQLite WAL, *Adaptive AIMD*, verifikasi SHA-256/BLAKE3, CLI produksi, serta 9 skenario *E2E torture test*.
 - [x] **M2 & M3 — Aplikasi Desktop Windows & Rilis Pertama (`v0.1.0`):** UI Tauri v2 + React/TS/Tailwind (Gelap/Terang, EN/ID, visualisasi segmen *real-time*, grafik kecepatan, *System Tray*, Pembaruan Link 1-Klik) + rilis GitHub otomatis (`.msi`, NSIS `.exe`, CLI `.zip`/`.tar.gz`, `SHA256SUMS`).
-- [ ] **M4 — Setara IDM (`v0.2.0`):** Ekstensi Browser Manifest V3 + `stdio` Native Messaging Host, *sniffer* HLS (`.m3u8`) & DASH (`.mpd`) + muxer FFmpeg.
+- [x] **M4 — Setara IDM (`v0.2.0`):** Ekstensi Browser Manifest V3 (Chrome/Edge/Firefox) + `stdio` Native Messaging Host + *loopback companion bridge* + engine & *sniffer* aliran paralel HLS (`.m3u8`).
 - [ ] **M5 — Melampaui IDM (`v0.3.0`):** HTTP/3 (QUIC), plugin `yt-dlp`, dukungan BitTorrent/Magnet, otomasi pasca-unduh (*hooks*), paket Winget/Scoop.
 - [ ] **M6 — Ekspansi Lintas Platform (`v1.0.0`):** Aplikasi Android (`.apk`, *Scoped Storage*, *Share-Sheet*, *Foreground Service*), paket Linux (AppImage, `.deb`, `.rpm`), dan sinkronisasi LAN Desktop ↔ Android.
 

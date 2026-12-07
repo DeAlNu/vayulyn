@@ -68,6 +68,23 @@ enum Commands {
     },
     /// List persisted downloads from the SQLite WAL store.
     List,
+    /// Download an HLS (`.m3u8`) adaptive stream with parallel segment fetching.
+    Hls {
+        /// Master or Media `.m3u8` playlist URL.
+        url: String,
+        /// Output directory (defaults to current directory).
+        #[arg(short = 'o', long = "out-dir", default_value = ".")]
+        out_dir: PathBuf,
+        /// Output filename (e.g., `video.ts`).
+        #[arg(short = 'n', long = "name", default_value = "stream.ts")]
+        filename: String,
+        /// Maximum parallel segment fetches (default: 6).
+        #[arg(short = 'c', long = "connections", default_value_t = 6)]
+        connections: usize,
+        /// Extra HTTP header in "Name: Value" format (repeatable).
+        #[arg(short = 'H', long = "header")]
+        headers: Vec<String>,
+    },
     /// Compute or verify a local file's cryptographic checksum.
     Verify {
         /// Path to the local file.
@@ -202,6 +219,29 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     d.filename
                 );
             }
+        }
+        Commands::Hls {
+            url,
+            out_dir,
+            filename,
+            connections,
+            headers,
+        } => {
+            let client = reqwest::Client::builder()
+                .user_agent(format!("Vayulyn/{}", env!("CARGO_PKG_VERSION")))
+                .build()?;
+            let header_map = parse_headers(&headers);
+            println!("Fetching HLS stream -> {filename} ({connections} parallel workers)...");
+            let saved = vayulyn_core::hls::download_hls_stream(
+                &client,
+                &url,
+                &header_map,
+                &out_dir,
+                &filename,
+                connections,
+            )
+            .await?;
+            println!("Completed HLS stream: {}", saved.display());
         }
         Commands::Verify {
             file,

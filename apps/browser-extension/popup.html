@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Vayulyn Extension</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="header">
+      <div>
+        <h1>Vayulyn</h1>
+        <p class="subtitle">Swift as wind, seamless as water</p>
+      </div>
+      <span id="status-pill" class="pill offline">Checking...</span>
+    </header>
+
+    <section class="card row">
+      <span>Auto-Intercept Downloads</span>
+      <label class="switch">
+        <input type="checkbox" id="toggle-intercept" checked />
+        <span class="slider"></span>
+      </label>
+    </section>
+
+    <section class="card">
+      <div class="label">Quick Send URL</div>
+      <div class="input-row">
+        <input id="quick-url" type="url" placeholder="https://example.com/file.zip" />
+        <button id="send-btn" class="btn-primary">Send</button>
+      </div>
+      <div id="feedback" class="feedback"></div>
+    </section>
+
+    <section class="card">
+      <div class="label">Detected Media Streams (HLS / DASH)</div>
+      <div id="media-list" class="media-list">
+        <div class="empty">No HLS/DASH streams detected on this tab yet.</div>
+      </div>
+    </section>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -66,7 +66,7 @@ Read the full technical design in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [x] **M0 — Foundation:** Monorepo workspace, security-first filename sanitizer, bilingual docs, CI pipeline.
 - [x] **M1 — Production Core Engine (`v0.1.0`):** Async HTTP/1.1–2 engine (`tokio` + `reqwest`), race-free Dynamic Bisection, Zero-Assembly `.vayulyn.part` writer, SQLite WAL crash-safe resume, Adaptive AIMD concurrency, SHA-256/BLAKE3 verification, CLI, and 9-scenario E2E torture test suite.
 - [x] **M2 & M3 — Windows Desktop App & First Release (`v0.1.0`):** Tauri v2 + React/TS/Tailwind UI (Dark/Light, EN/ID, live segment visualizer, speed sparkline, system tray, One-Click Smart Link Refresh) + automated GitHub Releases (`.msi`, NSIS `.exe`, CLI `.zip`/`.tar.gz`, `SHA256SUMS`).
-- [ ] **M4 — IDM Parity (`v0.2.0`):** Manifest V3 Browser Extension + `stdio` Native Messaging Host, HLS (`.m3u8`) / DASH (`.mpd`) sniffer + FFmpeg muxer.
+- [x] **M4 — IDM Parity (`v0.2.0`):** Manifest V3 Browser Extension (Chrome/Edge/Firefox) + `stdio` Native Messaging Host + loopback companion bridge + HLS (`.m3u8`) parallel stream engine & media sniffer.
 - [ ] **M5 — Beyond IDM (`v0.3.0`):** HTTP/3 (QUIC), `yt-dlp` plugin, BitTorrent/Magnet support, post-download automation hooks, Winget/Scoop packages.
 - [ ] **M6 — Cross-Platform Expansion (`v1.0.0`):** Android app (`.apk`, Scoped Storage, Share-Sheet capture, Foreground Service), Linux desktop packages (AppImage, `.deb`, `.rpm`), and Desktop ↔ Android LAN sync.
 

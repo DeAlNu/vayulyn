@@ -7,6 +7,7 @@ pub mod checksum;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod hls;
 pub mod io;
 pub mod probe;
 pub mod sanitizer;

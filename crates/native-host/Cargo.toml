@@ -1,0 +1,22 @@
+[package]
+name = "vayulyn-native-host"
+description = "Lightweight stdio Native Messaging bridge between browser extensions and Vayulyn"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "vayulyn-native-host"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

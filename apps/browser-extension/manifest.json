@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "Vayulyn Download Manager Integration",
+  "version": "0.2.0",
+  "description": "High-speed download interception, session cookie bridging, and HLS/DASH media stream sniffing for Vayulyn.",
+  "permissions": [
+    "downloads",
+    "webRequest",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:47892/*",
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Vayulyn Integration"
+  }
+}

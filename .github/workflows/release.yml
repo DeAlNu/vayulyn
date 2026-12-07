@@ -41,11 +41,12 @@ jobs:
       - name: Run core E2E reliability suite before releasing
         run: cargo test --workspace
 
-      - name: Build vayulyn-cli (Windows x64)
+      - name: Build vayulyn-cli & native-host (Windows x64) & Browser Extension
         run: |
-          cargo build --release -p vayulyn-cli
+          cargo build --release -p vayulyn-cli -p vayulyn-native-host
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Compress-Archive -Path target/release/vayulyn.exe, LICENSE, README.md -DestinationPath "release-assets/vayulyn-cli-windows-x64.zip" -Force
+          Compress-Archive -Path target/release/vayulyn.exe, target/release/vayulyn-native-host.exe, LICENSE, README.md -DestinationPath "release-assets/vayulyn-cli-windows-x64.zip" -Force
+          Compress-Archive -Path apps/browser-extension/* -DestinationPath "release-assets/vayulyn-browser-extension-mv3.zip" -Force
 
       - name: Install desktop frontend dependencies
         working-directory: apps/desktop
