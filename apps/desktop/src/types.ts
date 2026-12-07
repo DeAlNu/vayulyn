@@ -12,6 +12,15 @@ export type SegmentStatus = "pending" | "active" | "completed";
 
 export type ChecksumAlgorithm = "sha256" | "blake3";
 
+export type FileCategory =
+  | "Videos"
+  | "Audio"
+  | "Archives"
+  | "Programs"
+  | "Documents"
+  | "Images"
+  | "Other";
+
 export interface ExpectedChecksum {
   algorithm: ChecksumAlgorithm;
   hex_digest: string;
@@ -66,6 +75,9 @@ export interface DownloadProgress {
   downloaded_bytes: number;
   total_size?: number | null;
   speed_bps: number;
+  avg_speed_bps?: number;
+  peak_speed_bps?: number;
+  elapsed_secs?: number;
   eta_secs?: number | null;
   active_connections: number;
   segments: Segment[];
@@ -104,11 +116,30 @@ export interface EngineInfo {
   default_download_dir: string;
   database_path: string;
   global_speed_limit_bps?: number | null;
+  max_concurrent_downloads: number;
   default_max_connections: number;
+  min_split_kib: number;
+  max_retries_per_segment: number;
+  connect_timeout_secs: number;
+  read_timeout_secs: number;
   auto_sort: boolean;
   auto_extract_zip: boolean;
   shutdown_on_complete: boolean;
   proxy_url?: string | null;
+}
+
+export interface EngineSettingsPayload {
+  global_speed_limit_bps: number | null;
+  max_concurrent_downloads: number;
+  default_max_connections: number;
+  min_split_kib: number;
+  max_retries_per_segment: number;
+  connect_timeout_secs: number;
+  read_timeout_secs: number;
+  auto_sort: boolean;
+  auto_extract_zip: boolean;
+  shutdown_on_complete: boolean;
+  proxy_url: string | null;
 }
 
 export interface SidecarStatus {
@@ -128,6 +159,13 @@ export interface MediaFormatOption {
   has_audio: boolean;
 }
 
+export interface PlaylistEntry {
+  index: number;
+  title: string;
+  url: string;
+  duration_secs?: number | null;
+}
+
 export interface MediaExtractInfo {
   title: string;
   uploader?: string | null;
@@ -135,4 +173,23 @@ export interface MediaExtractInfo {
   thumbnail?: string | null;
   webpage_url: string;
   formats: MediaFormatOption[];
+  playlist_entries?: PlaylistEntry[];
+}
+
+export interface GrabbedLink {
+  url: string;
+  guessed_filename: string;
+  category: FileCategory;
+  likely_downloadable: boolean;
+}
+
+export interface VerifiedLink {
+  url: string;
+  online: boolean;
+  filename: string;
+  content_length?: number | null;
+  supports_range: boolean;
+  content_type?: string | null;
+  category: FileCategory;
+  error?: string | null;
 }

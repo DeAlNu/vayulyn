@@ -1,11 +1,12 @@
-// Vayulyn MV3 Background Service Worker (v0.6.0)
-// Fixes & Upgrades:
-// 1. Uses `chrome.downloads.onDeterminingFilename` so redirected URLs, filenames,
-//    MIME types, and token-based links (GitHub, Drive, MediaFire, CDNs) are always captured.
-// 2. Supports BOTH IDM-style Confirmation Dialog (default) and AB DM-style Silent Mode.
-// 3. Full Session Cookie + Referer + User-Agent bridging + Chrome Notifications feedback.
-// 4. Sniffs HLS (.m3u8), DASH (.mpd), and direct video streams + 1,000+ sites via yt-dlp.
-// 5. Right-click "Download Selected Links (Batch)" and "Grab Page Video".
+// Vayulyn MV3 Background Service Worker (v0.7.0)
+// Features:
+// 1. Auto-Detect Sensitivity Slider (0% Manual -> 50% Optimal Default -> 100% Catch-All).
+// 2. Uses `chrome.downloads.onDeterminingFilename` so redirected URLs, filenames,
+//    MIME types, and token-based links (GitHub, Drive, MediaFire, CDNs) are reliably captured.
+// 3. Supports BOTH IDM-style Confirmation Dialog (default) and AB DM-style Silent Mode.
+// 4. Full Session Cookie + Referer + User-Agent bridging + custom excluded domains.
+// 5. Sniffs HLS (.m3u8), DASH (.mpd), video/audio streams + 1,000+ sites via yt-dlp.
+// 6. JDownloader-Pro DOM/HTML Page & Selection LinkGrabber -> Vayulyn Batch Verifier.
 
 const COMPANION_BASE = "http://127.0.0.1:47892";
 const NATIVE_HOST_NAME = "io.github.dealnu.vayulyn";
@@ -14,18 +15,41 @@ const EXCLUDED_HOST_PATTERNS = [
   /\.download\.windowsupdate\.com$/i,
   /\.gvt1\.com$/i,
   /msedge\.b\.tlu\.dl\.delivery\.mp\.microsoft\.com$/i,
-  /^web\.whatsapp\.com$/i,
 ];
 
-const EXCLUDED_EXTENSIONS = new Set(["html", "htm", "mhtml", "xhtml", "crx", "xpi"]);
+const CONSERVATIVE_EXTENSIONS = new Set([
+  "zip", "rar", "7z", "tar", "gz", "xz", "bz2", "zst",
+  "exe", "msi", "msix", "dmg", "pkg", "deb", "rpm", "appimage", "apk", "iso", "img",
+  "mp4", "mkv", "webm", "mov", "avi", "flv", "ts",
+  "mp3", "flac", "wav", "m4a", "ogg", "opus",
+  "pdf", "epub", "docx", "xlsx", "pptx",
+]);
+
+const DEFAULT_EXCLUDED_EXTENSIONS = new Set([
+  "html", "htm", "mhtml", "xhtml", "crx", "xpi", "css", "js", "mjs",
+]);
 
 const VIDEO_SITE_PATTERN =
   /(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|vimeo\.com|twitch\.tv|x\.com|twitter\.com|facebook\.com|fb\.watch|dailymotion\.com|bilibili\.com|reddit\.com)/i;
 
-// Per-tab sniffed streams: tabId -> Array<{ url, kind, seenAt }>
+// Per-tab sniffed streams/assets: tabId -> Array<{ url, kind, seenAt }>
 const tabMediaMap = new Map();
 // Prevent double-handling same download ID
 const handledDownloadIds = new Set();
+// Cached sensitivity for synchronous webRequest listener
+let cachedSensitivity = 50;
+
+function syncCachedSettings() {
+  chrome.storage.local.get({ sensitivity: 50 }, (res) => {
+    cachedSensitivity = Number.isFinite(res.sensitivity) ? Number(res.sensitivity) : 50;
+  });
+}
+
+chrome.storage.onChanged.addListener((changes) => {
+  if (changes.sensitivity) {
+    cachedSensitivity = Number(changes.sensitivity.newValue ?? 50);
+  }
+});
 
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
@@ -36,8 +60,13 @@ function setupContextMenus() {
     });
     chrome.contextMenus.create({
       id: "vayulyn-download-selection",
-      title: "Download Selected Links with Vayulyn (Batch)",
+      title: "Grab Selected Links / HTML with Vayulyn (Batch)",
       contexts: ["selection"],
+    });
+    chrome.contextMenus.create({
+      id: "vayulyn-grab-page-links",
+      title: "Grab All Downloadable Links on Page (Batch)",
+      contexts: ["page"],
     });
     chrome.contextMenus.create({
       id: "vayulyn-grab-page-video",
@@ -53,18 +82,36 @@ chrome.runtime.onInstalled.addListener(() => {
       interceptEnabled: true,
       silentMode: false,
       floatingBtnEnabled: true,
-      minSizeBytes: 50 * 1024,
+      sensitivity: 50,
+      excludedDomains: "web.whatsapp.com",
     },
     (existing) => {
       chrome.storage.local.set(existing);
+      cachedSensitivity = Number(existing.sensitivity ?? 50);
     }
   );
   setupContextMenus();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  syncCachedSettings();
   setupContextMenus();
 });
+
+syncCachedSettings();
+
+async function collectDomLinksFromTab(tabId, selectionOnly) {
+  if (tabId === undefined || tabId < 0) return "";
+  try {
+    const resp = await chrome.tabs.sendMessage(tabId, {
+      type: "COLLECT_PAGE_LINKS",
+      selectionOnly: Boolean(selectionOnly),
+    });
+    return resp && typeof resp.rawText === "string" ? resp.rawText : "";
+  } catch {
+    return "";
+  }
+}
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "vayulyn-download-link") {
@@ -84,12 +131,27 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 
   if (info.menuItemId === "vayulyn-download-selection") {
-    const text = info.selectionText || "";
-    if (!text.trim()) return;
-    const ok = await postCompanion("/api/v1/batch", { raw_text: text });
+    const domLinks = await collectDomLinksFromTab(tab?.id, true);
+    const combined = [domLinks, info.selectionText || ""].filter(Boolean).join("\n");
+    if (!combined.trim()) return;
+    const ok = await postCompanion("/api/v1/batch", { raw_text: combined });
     notifyBrowser(
       ok ? "Opened in Vayulyn Batch LinkGrabber" : "Vayulyn Desktop Offline",
-      ok ? "Review and queue your selected links in Vayulyn." : "Start Vayulyn Desktop first."
+      ok ? "Verify & select links in Vayulyn Desktop." : "Start Vayulyn Desktop first."
+    );
+    return;
+  }
+
+  if (info.menuItemId === "vayulyn-grab-page-links") {
+    const domLinks = await collectDomLinksFromTab(tab?.id, false);
+    if (!domLinks.trim()) {
+      notifyBrowser("No Links Found", "No downloadable links detected on this page.");
+      return;
+    }
+    const ok = await postCompanion("/api/v1/batch", { raw_text: domLinks });
+    notifyBrowser(
+      ok ? "Page Links Sent to Vayulyn" : "Vayulyn Desktop Offline",
+      ok ? "Click Verify All Links in Vayulyn to inspect." : "Start Vayulyn Desktop first."
     );
     return;
   }
@@ -109,21 +171,32 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-// Sniff HLS (.m3u8), DASH (.mpd), and direct video streams per tab
+// Sniff HLS (.m3u8), DASH (.mpd), direct video/audio, and (at high sensitivity) downloadable assets
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
     if (details.tabId < 0) return;
     const url = details.url;
     if (!/^https?:\/\//i.test(url)) return;
+    if (cachedSensitivity <= 0) return;
 
     let kind = null;
     if (/\.m3u8(\?|$)/i.test(url)) kind = "HLS";
     else if (/\.mpd(\?|$)/i.test(url)) kind = "DASH";
     else if (
-      (details.type === "media" || /\.(mp4|webm|mkv)(\?|$)/i.test(url)) &&
+      (details.type === "media" || /\.(mp4|webm|mkv|mov)(\?|$)/i.test(url)) &&
       !/googlevideo\.com\/videoplayback/i.test(url)
     ) {
       kind = "VIDEO";
+    } else if (
+      cachedSensitivity >= 65 &&
+      /\.(mp3|m4a|flac|ogg|opus|wav|aac)(\?|$)/i.test(url)
+    ) {
+      kind = "AUDIO";
+    } else if (
+      cachedSensitivity >= 90 &&
+      /\.(zip|rar|7z|pdf|exe|msi|iso|apk|dmg|tar\.gz)(\?|$)/i.test(url)
+    ) {
+      kind = "FILE";
     }
 
     if (!kind) return;
@@ -131,7 +204,7 @@ chrome.webRequest.onBeforeRequest.addListener(
     const list = tabMediaMap.get(details.tabId) || [];
     if (!list.some((item) => item.url === url)) {
       list.unshift({ url, kind, seenAt: Date.now() });
-      tabMediaMap.set(details.tabId, list.slice(0, 15));
+      tabMediaMap.set(details.tabId, list.slice(0, 25));
       chrome.action.setBadgeText({
         tabId: details.tabId,
         text: String(list.length),
@@ -170,12 +243,21 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   (async () => {
     try {
       const settings = await getSettings();
-      if (!settings.interceptEnabled) {
+      const sensitivity = Number(settings.sensitivity ?? 50);
+      if (!settings.interceptEnabled || sensitivity <= 0) {
         suggest();
         return;
       }
 
-      if (shouldExcludeDownload(url, item.filename, item.fileSize, settings.minSizeBytes)) {
+      if (
+        shouldExcludeDownload(
+          url,
+          item.filename,
+          item.fileSize,
+          sensitivity,
+          settings.excludedDomains || ""
+        )
+      ) {
         suggest();
         return;
       }
@@ -216,24 +298,59 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   return true;
 });
 
-function shouldExcludeDownload(rawUrl, filename, fileSize, minSizeBytes) {
+function shouldExcludeDownload(rawUrl, filename, fileSize, sensitivity, excludedDomainsRaw) {
   try {
     const parsed = new URL(rawUrl);
-    if (EXCLUDED_HOST_PATTERNS.some((re) => re.test(parsed.hostname))) {
+    const host = parsed.hostname.toLowerCase();
+
+    if (EXCLUDED_HOST_PATTERNS.some((re) => re.test(host))) {
       return true;
     }
-    if (typeof fileSize === "number" && fileSize > 0 && fileSize < minSizeBytes) {
+
+    const customExcluded = String(excludedDomainsRaw || "")
+      .split(/[\s,;]+/)
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean);
+    if (customExcluded.some((d) => host === d || host.endsWith(`.${d}`))) {
       return true;
     }
+
     const nameToCheck = (filename || parsed.pathname || "").toLowerCase();
-    const ext = nameToCheck.includes(".") ? nameToCheck.split(".").pop() : "";
-    if (ext && EXCLUDED_EXTENSIONS.has(ext)) {
-      return true;
+    const cleanName = nameToCheck.split("?")[0].split("#")[0];
+    const ext = cleanName.includes(".") ? cleanName.split(".").pop() : "";
+    const knownSize = typeof fileSize === "number" && fileSize > 0 ? fileSize : null;
+
+    // 100% Maximum Sensitivity: catch literally everything downloadable (0 B threshold)
+    if (sensitivity >= 95) {
+      return false;
     }
+
+    // 75% - 94% Aggressive: 5 KiB threshold, only skip browser extension packages (.crx/.xpi)
+    if (sensitivity >= 75) {
+      if (knownSize !== null && knownSize < 5 * 1024) return true;
+      if (ext === "crx" || ext === "xpi") return true;
+      return false;
+    }
+
+    // 35% - 74% Optimal Default (50%): 50 KiB threshold, skip web pages/scripts
+    if (sensitivity >= 35) {
+      if (knownSize !== null && knownSize < 50 * 1024) return true;
+      if (ext && DEFAULT_EXCLUDED_EXTENSIONS.has(ext)) return true;
+      return false;
+    }
+
+    // 1% - 34% Conservative / Rare: only >= 5 MiB OR classic downloadable extensions
+    if (knownSize !== null && knownSize >= 5 * 1024 * 1024) {
+      return false;
+    }
+    if (ext && CONSERVATIVE_EXTENSIONS.has(ext)) {
+      if (knownSize !== null && knownSize < 256 * 1024) return true;
+      return false;
+    }
+    return true;
   } catch {
     return true;
   }
-  return false;
 }
 
 async function getSettings() {
@@ -241,7 +358,8 @@ async function getSettings() {
     interceptEnabled: true,
     silentMode: false,
     floatingBtnEnabled: true,
-    minSizeBytes: 50 * 1024,
+    sensitivity: 50,
+    excludedDomains: "web.whatsapp.com",
   });
 }
 
@@ -271,7 +389,7 @@ async function checkCompanionHealth() {
     });
     if (!res.ok) return { online: false, version: null };
     const data = await res.json();
-    return { online: true, version: data.version || "0.6.0" };
+    return { online: true, version: data.version || "0.7.0" };
   } catch {
     return { online: false, version: null };
   }
@@ -348,6 +466,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         interceptEnabled: settings.interceptEnabled,
         silentMode: settings.silentMode,
         floatingBtnEnabled: settings.floatingBtnEnabled,
+        sensitivity: Number(settings.sensitivity ?? 50),
+        excludedDomains: settings.excludedDomains || "",
+        tabId,
         tabUrl,
         media,
       });
@@ -357,6 +478,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "UPDATE_SETTINGS") {
     chrome.storage.local.set(msg.patch || {}).then(() => {
+      if (msg.patch && msg.patch.sensitivity !== undefined) {
+        cachedSensitivity = Number(msg.patch.sensitivity);
+      }
       sendResponse({ ok: true });
     });
     return true;
@@ -371,6 +495,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
       sendResponse({ ok });
     });
+    return true;
+  }
+
+  if (msg.type === "GRAB_PAGE_LINKS") {
+    (async () => {
+      const domLinks = await collectDomLinksFromTab(msg.tabId, false);
+      if (!domLinks.trim()) {
+        sendResponse({ ok: false, reason: "no_links" });
+        return;
+      }
+      const ok = await postCompanion("/api/v1/batch", { raw_text: domLinks });
+      sendResponse({ ok });
+    })();
     return true;
   }
 

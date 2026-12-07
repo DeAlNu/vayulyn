@@ -5,10 +5,13 @@ import type {
   DownloadEvent,
   DownloadRecord,
   EngineInfo,
+  EngineSettingsPayload,
+  GrabbedLink,
   MediaExtractInfo,
   ProbeMetadata,
   Segment,
   SidecarStatus,
+  VerifiedLink,
 } from "./types";
 
 export const api = {
@@ -22,6 +25,10 @@ export const api = {
     invoke<DownloadRecord>("add_and_start_download", { payload }),
   expandBatchUrls: (rawText: string) =>
     invoke<string[]>("expand_batch_urls", { rawText }),
+  extractGrabbedLinks: (rawText: string) =>
+    invoke<GrabbedLink[]>("extract_grabbed_links", { rawText }),
+  verifyBatchUrls: (urls: string[], headers: Record<string, string> = {}) =>
+    invoke<VerifiedLink[]>("verify_batch_urls", { urls, headers }),
   addBatchDownloads: (
     urls: string[],
     saveDir: string | undefined,
@@ -64,6 +71,9 @@ export const api = {
       shutdownOnComplete,
       proxyUrl,
     }),
+  updateEngineSettings: (payload: EngineSettingsPayload) =>
+    invoke<EngineInfo>("update_engine_settings", { payload }),
+  resetOptimalSettings: () => invoke<EngineInfo>("reset_optimal_settings"),
   getSidecarStatus: () => invoke<SidecarStatus>("get_sidecar_status"),
   installYtdlpSidecar: () => invoke<SidecarStatus>("install_ytdlp_sidecar"),
   probeMediaYtdlp: (url: string) =>
@@ -73,6 +83,7 @@ export const api = {
     title: string | null,
     formatSpec: string | null,
     audioOnly: boolean,
+    clipRange: string | null,
     saveDir: string | undefined
   ) =>
     invoke<string>("download_media_ytdlp", {
@@ -80,6 +91,7 @@ export const api = {
       title,
       formatSpec,
       audioOnly,
+      clipRange,
       saveDir,
     }),
   extractZipArchive: (path: string) =>
@@ -138,4 +150,29 @@ export function formatEta(seconds?: number | null): string {
   if (mins < 60) return `${mins}m ${secs}s`;
   const hrs = Math.floor(mins / 60);
   return `${hrs}h ${mins % 60}m`;
+}
+
+export function formatDuration(seconds?: number | null): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+    return "—";
+  }
+  const s = Math.floor(seconds);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const remS = s % 60;
+  if (m < 60) return `${m}m ${remS}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m ${remS}s`;
+}
+
+export function formatTimestamp(iso?: string | null): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }) + " · " + d.toLocaleDateString([], { month: "short", day: "2-digit" });
 }

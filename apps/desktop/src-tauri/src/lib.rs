@@ -7,20 +7,24 @@ mod companion;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 use vayulyn_core::{
-    batch::extract_and_expand_urls,
+    batch::{
+        extract_and_expand_urls, extract_grabbed_links as core_extract_grabbed_links,
+        verify_batch_urls as core_verify_batch_urls, GrabbedLink, VerifiedLink,
+    },
     dash::download_dash_stream,
     hls::download_hls_stream,
     hooks::{
         auto_sort_file, cancel_system_shutdown, detect_sidecars, download_ytdlp_media_streaming,
-        extract_zip_safe, probe_ytdlp_media, remux_ts_to_mp4_if_available,
+        extract_zip_safe, hide_console_window, probe_ytdlp_media, remux_ts_to_mp4_if_available,
         schedule_system_shutdown, MediaExtractInfo, SidecarStatus,
     },
     sanitizer::sanitize_filename,
@@ -28,13 +32,67 @@ use vayulyn_core::{
     DownloadStatus, EngineConfig, ExpectedChecksum, ProbeMetadata, Segment,
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+const fn default_max_concurrent() -> usize {
+    3
+}
+const fn default_max_conns() -> usize {
+    8
+}
+const fn default_min_split_kib() -> u64 {
+    512
+}
+const fn default_max_retries() -> u32 {
+    6
+}
+const fn default_connect_timeout() -> u64 {
+    20
+}
+const fn default_read_timeout() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSettings {
+    #[serde(default)]
     global_speed_limit_bps: Option<u64>,
+    #[serde(default = "default_max_concurrent")]
+    max_concurrent_downloads: usize,
+    #[serde(default = "default_max_conns")]
+    default_max_connections: usize,
+    #[serde(default = "default_min_split_kib")]
+    min_split_kib: u64,
+    #[serde(default = "default_max_retries")]
+    max_retries_per_segment: u32,
+    #[serde(default = "default_connect_timeout")]
+    connect_timeout_secs: u64,
+    #[serde(default = "default_read_timeout")]
+    read_timeout_secs: u64,
+    #[serde(default)]
     auto_sort: bool,
+    #[serde(default)]
     auto_extract_zip: bool,
+    #[serde(default)]
     shutdown_on_complete: bool,
+    #[serde(default)]
     proxy_url: Option<String>,
+}
+
+impl Default for PersistedSettings {
+    fn default() -> Self {
+        Self {
+            global_speed_limit_bps: None,
+            max_concurrent_downloads: default_max_concurrent(),
+            default_max_connections: default_max_conns(),
+            min_split_kib: default_min_split_kib(),
+            max_retries_per_segment: default_max_retries(),
+            connect_timeout_secs: default_connect_timeout(),
+            read_timeout_secs: default_read_timeout(),
+            auto_sort: false,
+            auto_extract_zip: false,
+            shutdown_on_complete: false,
+            proxy_url: None,
+        }
+    }
 }
 
 struct AutomationFlags {
@@ -57,7 +115,27 @@ struct EngineInfo {
     default_download_dir: String,
     database_path: String,
     global_speed_limit_bps: Option<u64>,
+    max_concurrent_downloads: usize,
     default_max_connections: usize,
+    min_split_kib: u64,
+    max_retries_per_segment: u32,
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
+    auto_sort: bool,
+    auto_extract_zip: bool,
+    shutdown_on_complete: bool,
+    proxy_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EngineSettingsPayload {
+    global_speed_limit_bps: Option<u64>,
+    max_concurrent_downloads: usize,
+    default_max_connections: usize,
+    min_split_kib: u64,
+    max_retries_per_segment: u32,
+    connect_timeout_secs: u64,
+    read_timeout_secs: u64,
     auto_sort: bool,
     auto_extract_zip: bool,
     shutdown_on_complete: bool,
@@ -77,8 +155,7 @@ struct AddDownloadPayload {
     expected_checksum: Option<ExpectedChecksum>,
 }
 
-#[tauri::command]
-fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
+fn build_engine_info(state: &AppState) -> EngineInfo {
     let cfg = state.engine.config();
     let persisted = state
         .settings_lock
@@ -90,7 +167,12 @@ fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
         default_download_dir: cfg.default_download_dir.to_string_lossy().into_owned(),
         database_path: cfg.database_path.to_string_lossy().into_owned(),
         global_speed_limit_bps: persisted.global_speed_limit_bps,
-        default_max_connections: cfg.default_max_connections,
+        max_concurrent_downloads: persisted.max_concurrent_downloads,
+        default_max_connections: persisted.default_max_connections,
+        min_split_kib: persisted.min_split_kib,
+        max_retries_per_segment: persisted.max_retries_per_segment,
+        connect_timeout_secs: persisted.connect_timeout_secs,
+        read_timeout_secs: persisted.read_timeout_secs,
         auto_sort: state.automation.auto_sort.load(Ordering::Relaxed),
         auto_extract_zip: state.automation.auto_extract_zip.load(Ordering::Relaxed),
         shutdown_on_complete: state
@@ -99,6 +181,11 @@ fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
             .load(Ordering::Relaxed),
         proxy_url: persisted.proxy_url,
     }
+}
+
+#[tauri::command]
+fn get_engine_info(state: State<'_, AppState>) -> EngineInfo {
+    build_engine_info(&state)
 }
 
 #[tauri::command]
@@ -132,13 +219,18 @@ async fn add_and_start_download(
     state: State<'_, AppState>,
     payload: AddDownloadPayload,
 ) -> Result<DownloadRecord, String> {
+    let fallback_conns = state
+        .settings_lock
+        .lock()
+        .map(|g| g.default_max_connections)
+        .unwrap_or_else(|_| default_max_conns());
     let req = DownloadRequest {
         url: payload.url,
         save_dir: payload.save_dir.map(PathBuf::from),
         filename: payload.filename,
         referrer_page_url: payload.referrer_page_url,
         headers: payload.headers,
-        max_connections: payload.max_connections,
+        max_connections: payload.max_connections.or(Some(fallback_conns)),
         speed_limit_bps: payload.speed_limit_bps,
         expected_checksum: payload.expected_checksum,
     };
@@ -161,6 +253,21 @@ fn expand_batch_urls(raw_text: String) -> Vec<String> {
 }
 
 #[tauri::command]
+fn extract_grabbed_links(raw_text: String) -> Vec<GrabbedLink> {
+    core_extract_grabbed_links(&raw_text)
+}
+
+#[tauri::command]
+async fn verify_batch_urls(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    headers: Option<BTreeMap<String, String>>,
+) -> Result<Vec<VerifiedLink>, String> {
+    let hdrs = headers.unwrap_or_default();
+    Ok(core_verify_batch_urls(state.engine.http_client(), &urls, &hdrs, 8).await)
+}
+
+#[tauri::command]
 async fn add_batch_downloads(
     state: State<'_, AppState>,
     urls: Vec<String>,
@@ -168,6 +275,11 @@ async fn add_batch_downloads(
     max_connections: Option<usize>,
     start_immediately: bool,
 ) -> Result<Vec<DownloadRecord>, String> {
+    let fallback_conns = state
+        .settings_lock
+        .lock()
+        .map(|g| g.default_max_connections)
+        .unwrap_or_else(|_| default_max_conns());
     let mut added = Vec::new();
     for url in urls {
         let req = DownloadRequest {
@@ -176,7 +288,7 @@ async fn add_batch_downloads(
             filename: None,
             referrer_page_url: None,
             headers: BTreeMap::new(),
-            max_connections,
+            max_connections: max_connections.or(Some(fallback_conns)),
             speed_limit_bps: None,
             expected_checksum: None,
         };
@@ -324,6 +436,77 @@ fn set_automation_flags(
 }
 
 #[tauri::command]
+fn update_engine_settings(
+    state: State<'_, AppState>,
+    payload: EngineSettingsPayload,
+) -> EngineInfo {
+    let clean = PersistedSettings {
+        global_speed_limit_bps: payload.global_speed_limit_bps.filter(|&v| v > 0),
+        max_concurrent_downloads: payload.max_concurrent_downloads.clamp(1, 16),
+        default_max_connections: payload.default_max_connections.clamp(1, 32),
+        min_split_kib: payload.min_split_kib.clamp(64, 16_384),
+        max_retries_per_segment: payload.max_retries_per_segment.clamp(0, 30),
+        connect_timeout_secs: payload.connect_timeout_secs.clamp(5, 120),
+        read_timeout_secs: payload.read_timeout_secs.clamp(5, 300),
+        auto_sort: payload.auto_sort,
+        auto_extract_zip: payload.auto_extract_zip,
+        shutdown_on_complete: payload.shutdown_on_complete,
+        proxy_url: payload.proxy_url.filter(|s| !s.trim().is_empty()),
+    };
+
+    state
+        .engine
+        .set_global_speed_limit(clean.global_speed_limit_bps);
+    state
+        .automation
+        .auto_sort
+        .store(clean.auto_sort, Ordering::Relaxed);
+    state
+        .automation
+        .auto_extract_zip
+        .store(clean.auto_extract_zip, Ordering::Relaxed);
+    state
+        .automation
+        .shutdown_on_complete
+        .store(clean.shutdown_on_complete, Ordering::Relaxed);
+    if !clean.shutdown_on_complete {
+        let _ = cancel_system_shutdown();
+    }
+
+    if let Ok(mut guard) = state.settings_lock.lock() {
+        *guard = clean;
+        save_persisted_settings(&state.settings_path, &guard);
+    }
+    build_engine_info(&state)
+}
+
+#[tauri::command]
+fn reset_optimal_settings(state: State<'_, AppState>) -> EngineInfo {
+    let optimal = PersistedSettings::default();
+    state
+        .engine
+        .set_global_speed_limit(optimal.global_speed_limit_bps);
+    state
+        .automation
+        .auto_sort
+        .store(optimal.auto_sort, Ordering::Relaxed);
+    state
+        .automation
+        .auto_extract_zip
+        .store(optimal.auto_extract_zip, Ordering::Relaxed);
+    state
+        .automation
+        .shutdown_on_complete
+        .store(optimal.shutdown_on_complete, Ordering::Relaxed);
+    let _ = cancel_system_shutdown();
+    if let Ok(mut guard) = state.settings_lock.lock() {
+        *guard = optimal;
+        save_persisted_settings(&state.settings_path, &guard);
+    }
+    build_engine_info(&state)
+}
+
+#[tauri::command]
 fn get_sidecar_status(state: State<'_, AppState>) -> SidecarStatus {
     detect_sidecars(Some(&state.local_bin_dir))
 }
@@ -369,6 +552,7 @@ async fn probe_media_ytdlp(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn download_media_ytdlp(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -376,6 +560,7 @@ fn download_media_ytdlp(
     title: Option<String>,
     format_spec: Option<String>,
     audio_only: bool,
+    clip_range: Option<String>,
     save_dir: Option<String>,
 ) -> Result<String, String> {
     let dir = save_dir
@@ -390,10 +575,17 @@ fn download_media_ytdlp(
             .map_or(0, |d| d.as_millis())
     );
     let display_ext = if audio_only { "mp3" } else { "mp4" };
+    let clip_suffix = clip_range
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" [{}]", r.replace(':', "-")))
+        .unwrap_or_default();
     let safe_title = sanitize_filename(
         &title
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("video.{display_ext}")),
+            .map(|t| format!("{t}{clip_suffix}"))
+            .unwrap_or_else(|| format!("video{clip_suffix}.{display_ext}")),
     );
     let now = chrono::Utc::now();
     let initial_path = dir.join(&safe_title);
@@ -439,10 +631,14 @@ fn download_media_ytdlp(
     tauri::async_runtime::spawn(async move {
         let app_prog = app.clone();
         let prog_id = emit_id.clone();
+        let started = Instant::now();
+        let peak_speed = Arc::new(AtomicU64::new(0));
+        let peak_ref = Arc::clone(&peak_speed);
         let result = download_ytdlp_media_streaming(
             url,
             format_spec,
             audio_only,
+            clip_range,
             dir,
             Some(local_bin),
             move |p| {
@@ -454,6 +650,20 @@ fn download_media_ytdlp(
                 let downloaded = p
                     .total_bytes
                     .map_or(0, |t| ((t as f64) * (p.percent / 100.0)) as u64);
+                let elapsed_f = started.elapsed().as_secs_f64();
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    clippy::cast_precision_loss
+                )]
+                let avg_speed_bps = if elapsed_f > 0.1 {
+                    ((downloaded as f64) / elapsed_f) as u64
+                } else {
+                    p.speed_bps
+                };
+                let peak_bps = peak_ref
+                    .fetch_max(p.speed_bps, Ordering::Relaxed)
+                    .max(p.speed_bps);
                 let _ = app_prog.emit(
                     "vayulyn://event",
                     DownloadEvent::Progress(DownloadProgress {
@@ -461,6 +671,9 @@ fn download_media_ytdlp(
                         downloaded_bytes: downloaded,
                         total_size: p.total_bytes,
                         speed_bps: p.speed_bps,
+                        avg_speed_bps,
+                        peak_speed_bps: peak_bps,
+                        elapsed_secs: started.elapsed().as_secs(),
                         eta_secs: p.eta_secs,
                         active_connections: 1,
                         segments: Vec::new(),
@@ -509,10 +722,10 @@ async fn extract_zip_archive(path: String) -> Result<String, String> {
 fn open_file_in_os(path: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", &path])
-            .spawn()
-            .map_err(|e| e.to_string())?;
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", &path]);
+        hide_console_window(&mut cmd);
+        cmd.spawn().map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -633,6 +846,12 @@ fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PersistedSettings) {
     let cfg = EngineConfig {
         default_download_dir: download_dir,
         database_path: data_dir.join("vayulyn.db"),
+        max_concurrent_downloads: persisted.max_concurrent_downloads.clamp(1, 16),
+        default_max_connections: persisted.default_max_connections.clamp(1, 32),
+        min_split_bytes: persisted.min_split_kib.clamp(64, 16_384) * 1024,
+        max_retries_per_segment: persisted.max_retries_per_segment.clamp(0, 30),
+        connect_timeout_secs: persisted.connect_timeout_secs.clamp(5, 120),
+        read_timeout_secs: persisted.read_timeout_secs.clamp(5, 300),
         global_speed_limit_bps: persisted.global_speed_limit_bps,
         proxy_url: persisted.proxy_url.clone(),
         ..EngineConfig::default()
@@ -718,6 +937,8 @@ pub fn run() {
             probe_url,
             add_and_start_download,
             expand_batch_urls,
+            extract_grabbed_links,
+            verify_batch_urls,
             add_batch_downloads,
             download_stream_url,
             pause_download,
@@ -727,6 +948,8 @@ pub fn run() {
             delete_download,
             set_global_speed_limit,
             set_automation_flags,
+            update_engine_settings,
+            reset_optimal_settings,
             get_sidecar_status,
             install_ytdlp_sidecar,
             probe_media_ytdlp,

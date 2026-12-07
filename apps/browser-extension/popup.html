@@ -39,10 +39,44 @@
     </section>
 
     <section class="card">
-      <div class="label">Current Page Video (YouTube / 1,000+ Sites)</div>
-      <button id="grab-page-btn" class="btn-primary" style="width: 100%">
-        Grab Video on This Page
-      </button>
+      <div class="row" style="margin-bottom: 4px">
+        <span class="label" style="margin-bottom: 0">Auto-Detect Sensitivity</span>
+        <span id="sensitivity-badge" class="badge">50% • Optimal</span>
+      </div>
+      <input
+        type="range"
+        id="sensitivity-slider"
+        min="0"
+        max="100"
+        step="5"
+        value="50"
+        class="range-slider"
+      />
+      <div class="range-ticks">
+        <span>0% Off</span>
+        <span>25% Rare</span>
+        <span>50% Optimal</span>
+        <span>100% All</span>
+      </div>
+      <div id="sensitivity-desc" class="hint">
+        Balanced default: captures common files &amp; CDN links (&ge;50 KiB), skips web pages.
+      </div>
+      <div style="margin-top: 8px">
+        <input
+          id="excluded-domains"
+          type="text"
+          class="text-input"
+          placeholder="Excluded domains (e.g. web.whatsapp.com, localhost)"
+        />
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="label">Page &amp; Media Grabbers</div>
+      <div class="action-grid">
+        <button id="grab-page-btn" class="btn-primary">Grab Page Video</button>
+        <button id="grab-links-btn" class="btn-secondary">Grab All Page Links</button>
+      </div>
     </section>
 
     <section class="card">
@@ -55,7 +89,7 @@
     </section>
 
     <section class="card">
-      <div class="label">Detected Media Streams (HLS / DASH / Video)</div>
+      <div class="label">Detected Media &amp; Downloadable Assets</div>
       <div id="media-list" class="media-list">
         <div class="empty">No streams detected on this tab yet.</div>
       </div>

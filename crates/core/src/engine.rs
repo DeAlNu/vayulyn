@@ -26,13 +26,19 @@ use crate::segment::{Segment, SegmentPlanner};
 use crate::store::{DownloadRecord, DownloadStatus, StateStore};
 use crate::throttle::{AimdController, SpeedLimiter};
 
-/// Real-time progress snapshot emitted for UI/CLI consumers.
+/// Real-time progress & technical telemetry snapshot emitted for UI/CLI consumers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadProgress {
     pub download_id: String,
     pub downloaded_bytes: u64,
     pub total_size: Option<u64>,
     pub speed_bps: u64,
+    #[serde(default)]
+    pub avg_speed_bps: u64,
+    #[serde(default)]
+    pub peak_speed_bps: u64,
+    #[serde(default)]
+    pub elapsed_secs: u64,
     pub eta_secs: Option<u64>,
     pub active_connections: usize,
     pub segments: Vec<Segment>,
@@ -128,6 +134,12 @@ impl DownloadEngine {
     #[must_use]
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Returns the shared HTTP client configured with engine TLS, timeouts, and proxy settings.
+    #[must_use]
+    pub fn http_client(&self) -> &Client {
+        &self.client
     }
 
     /// Updates the global speed limit at runtime (`None` = unlimited).
@@ -452,6 +464,9 @@ impl DownloadEngine {
         let url = Arc::new(rec.final_url.clone());
 
         let mut workers: JoinSet<std::result::Result<u32, (u32, VayulynError)>> = JoinSet::new();
+        let session_started = Instant::now();
+        let initial_downloaded = { planner.lock().await.total_downloaded() };
+        let mut peak_speed_bps = 0u64;
         let mut last_tick = Instant::now();
         let mut last_checkpoint = Instant::now();
         let mut fatal_error: Option<VayulynError> = None;
@@ -593,6 +608,12 @@ impl DownloadEngine {
                 };
 
                 let eta_secs = total_size.saturating_sub(downloaded).checked_div(speed_bps);
+                peak_speed_bps = peak_speed_bps.max(speed_bps);
+                let elapsed_secs = session_started.elapsed().as_secs();
+                let session_bytes = downloaded.saturating_sub(initial_downloaded);
+                let avg_speed_bps = session_bytes
+                    .checked_div(elapsed_secs.max(1))
+                    .unwrap_or(speed_bps);
 
                 let _ = self
                     .events_tx
@@ -601,6 +622,9 @@ impl DownloadEngine {
                         downloaded_bytes: downloaded,
                         total_size: Some(total_size),
                         speed_bps,
+                        avg_speed_bps,
+                        peak_speed_bps,
+                        elapsed_secs,
                         eta_secs,
                         active_connections: active_conns,
                         segments: segments_snapshot.clone(),
@@ -698,6 +722,8 @@ impl DownloadEngine {
 
             let mut stream = resp.bytes_stream();
             let mut offset = 0u64;
+            let session_started = Instant::now();
+            let mut peak_speed_bps = 0u64;
             let mut last_tick = Instant::now();
             let mut window_bytes = 0u64;
             let mut stream_err: Option<String> = None;
@@ -733,6 +759,10 @@ impl DownloadEngine {
                     window_bytes = 0;
                     last_tick = Instant::now();
 
+                    peak_speed_bps = peak_speed_bps.max(speed_bps);
+                    let elapsed_secs = session_started.elapsed().as_secs();
+                    let avg_speed_bps =
+                        offset.checked_div(elapsed_secs.max(1)).unwrap_or(speed_bps);
                     let _ = self
                         .events_tx
                         .send(DownloadEvent::Progress(DownloadProgress {
@@ -740,6 +770,9 @@ impl DownloadEngine {
                             downloaded_bytes: offset,
                             total_size: rec.total_size,
                             speed_bps,
+                            avg_speed_bps,
+                            peak_speed_bps,
+                            elapsed_secs,
                             eta_secs: rec
                                 .total_size
                                 .and_then(|t| t.saturating_sub(offset).checked_div(speed_bps)),

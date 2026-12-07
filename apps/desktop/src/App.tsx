@@ -24,7 +24,7 @@ import {
   Trash2,
   Waves,
 } from "lucide-react";
-import { api, formatBytes, formatEta } from "./api";
+import { api, formatBytes, formatDuration, formatEta, formatTimestamp } from "./api";
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { RefreshLinkModal } from "./components/RefreshLinkModal";
 import { SegmentBar } from "./components/SegmentBar";
@@ -37,6 +37,7 @@ import type {
   DownloadProgress,
   DownloadRecord,
   EngineInfo,
+  EngineSettingsPayload,
   Segment,
 } from "./types";
 
@@ -92,6 +93,7 @@ export default function App() {
     null
   );
   const [scheduledTime, setScheduledTime] = useState("");
+  const [inspectorTab, setInspectorTab] = useState<"telemetry" | "segments" | "graph">("telemetry");
   const [toast, setToast] = useState<string | null>(null);
 
   const t = translations[locale];
@@ -198,6 +200,7 @@ export default function App() {
                       final_path: evt.final_path,
                       verified_checksum: evt.verified_checksum,
                       downloaded_bytes: d.total_size ?? d.downloaded_bytes,
+                      updated_at: new Date().toISOString(),
                     }
                   : d
               )
@@ -295,12 +298,18 @@ export default function App() {
   const handlePasteClipboard = async () => {
     try {
       const text = await navigator.clipboard.readText();
-      const urls = await api.expandBatchUrls(text);
-      if (urls.length === 0) {
+      const grabbed = await api.extractGrabbedLinks(text);
+      if (grabbed.length === 0) {
         notify("No HTTP/HTTPS URL found in clipboard.");
         return;
       }
-      if (urls.length > 1) {
+      const downloadable = grabbed.filter((g) => g.likely_downloadable);
+      const isHtmlOrMulti =
+        grabbed.length > 1 ||
+        /<[a-z][\s\S]*>/i.test(text) ||
+        text.includes("href=");
+
+      if (isHtmlOrMulti && (grabbed.length > 1 || downloadable.length !== 1)) {
         setAddInitialTab("batch");
         setAddInitialUrl("");
         setAddInitialFilename("");
@@ -312,7 +321,7 @@ export default function App() {
         setShowAdd(true);
         return;
       }
-      const single = urls[0];
+      const single = (downloadable[0] ?? grabbed[0]).url;
       const isVideoSite = /(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|vimeo\.com|twitch\.tv|x\.com)/i.test(
         single
       );
@@ -385,35 +394,22 @@ export default function App() {
     await api.resumeDownload(downloadId);
   };
 
-  const handleSaveSettings = async (opts: {
-    limitBps: number | null;
-    autoSort: boolean;
-    autoExtractZip: boolean;
-    shutdownOnComplete: boolean;
-    proxyUrl: string | null;
-    scheduledTime: string;
-  }) => {
-    await api.setGlobalSpeedLimit(opts.limitBps);
-    await api.setAutomationFlags(
-      opts.autoSort,
-      opts.autoExtractZip,
-      opts.shutdownOnComplete,
-      opts.proxyUrl
-    );
-    setScheduledTime(opts.scheduledTime);
-    setEngineInfo((prev) =>
-      prev
-        ? {
-            ...prev,
-            global_speed_limit_bps: opts.limitBps,
-            auto_sort: opts.autoSort,
-            auto_extract_zip: opts.autoExtractZip,
-            shutdown_on_complete: opts.shutdownOnComplete,
-            proxy_url: opts.proxyUrl,
-          }
-        : prev
-    );
-    notify("Engine settings saved to settings.json.");
+  const handleSaveSettings = async (
+    payload: EngineSettingsPayload,
+    nextScheduledTime: string
+  ) => {
+    const updated = await api.updateEngineSettings(payload);
+    setEngineInfo(updated);
+    setScheduledTime(nextScheduledTime);
+    notify("Engine configuration & tuning saved to settings.json.");
+  };
+
+  const handleResetOptimal = async (): Promise<EngineInfo> => {
+    const optimal = await api.resetOptimalSettings();
+    setEngineInfo(optimal);
+    setScheduledTime("");
+    notify("Restored Vayulyn benchmarked optimal defaults.");
+    return optimal;
   };
 
   const handleExtractZip = async (path: string) => {
@@ -464,7 +460,7 @@ export default function App() {
             <div className="flex items-center gap-2">
               <h1 className="text-base font-bold tracking-tight">Vayulyn</h1>
               <span className="rounded-md bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-400">
-                v{engineInfo?.version ?? "0.4.0"}
+                v{engineInfo?.version ?? "0.7.0"}
               </span>
               {scheduledTime && (
                 <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
@@ -692,8 +688,15 @@ export default function App() {
                                 <span className="font-mono text-cyan-400">
                                   {formatBytes(prog.speed_bps)}/s
                                 </span>
+                                {prog.avg_speed_bps ? (
+                                  <span className="font-mono text-slate-400">
+                                    avg {formatBytes(prog.avg_speed_bps)}/s
+                                  </span>
+                                ) : null}
                                 <span>ETA {formatEta(prog.eta_secs)}</span>
-                                <span>{prog.active_connections} conns</span>
+                                <span>
+                                  {prog.active_connections}/{dl.max_connections} conns
+                                </span>
                               </>
                             )}
                           </div>
@@ -805,69 +808,284 @@ export default function App() {
             )}
           </div>
 
-          {/* Bottom Inspector */}
+          {/* Pro Bottom Transfer Inspector */}
           <section
             className={`shrink-0 border-t px-4 py-3 ${
               darkMode
-                ? "border-slate-800/90 bg-slate-900/75"
+                ? "border-slate-800/90 bg-slate-900/80"
                 : "border-slate-200 bg-white"
             }`}
           >
             {selected ? (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                <div className="space-y-1.5 md:col-span-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-300">
-                      {t.inspector.segments} (
-                      {(
-                        liveProgress[selected.id]?.segments ??
-                        savedSegments[selected.id] ??
-                        []
-                      ).length}{" "}
-                      seg)
-                    </span>
-                    <span className="text-[11px] text-slate-400">
-                      {selected.supports_range
-                        ? t.inspector.multiSegment
-                        : t.inspector.singleStream}
-                    </span>
-                  </div>
-                  <SegmentBar
-                    segments={
-                      liveProgress[selected.id]?.segments ??
-                      savedSegments[selected.id] ??
-                      []
-                    }
-                    totalSize={selected.total_size}
-                    downloadedBytes={selected.downloaded_bytes}
-                    completed={selected.status === "completed"}
-                  />
-                  <div className="grid grid-cols-1 gap-1 pt-1 text-[11px] text-slate-400 sm:grid-cols-2">
-                    <div className="truncate">
-                      <span className="text-slate-500">
-                        {t.inspector.sourceUrl}:{" "}
-                      </span>
-                      <span className="font-mono text-slate-300">
-                        {selected.final_url}
-                      </span>
+              (() => {
+                const selProg = liveProgress[selected.id];
+                const selSegs =
+                  selProg?.segments ?? savedSegments[selected.id] ?? [];
+                const selSamples = speedHistory[selected.id] ?? [];
+                const startedMs = new Date(selected.created_at).getTime();
+                const updatedMs = new Date(selected.updated_at).getTime();
+                const completedDurationSecs =
+                  Number.isFinite(startedMs) &&
+                  Number.isFinite(updatedMs) &&
+                  updatedMs >= startedMs
+                    ? Math.max(1, Math.round((updatedMs - startedMs) / 1000))
+                    : null;
+                const elapsedSecs =
+                  selProg?.elapsed_secs !== undefined
+                    ? selProg.elapsed_secs
+                    : completedDurationSecs;
+                const currentSpeed =
+                  selected.status === "downloading"
+                    ? (selProg?.speed_bps ?? 0)
+                    : 0;
+                const avgSpeed =
+                  selProg?.avg_speed_bps ??
+                  (selected.status === "completed" &&
+                  completedDurationSecs &&
+                  selected.downloaded_bytes > 0
+                    ? Math.round(selected.downloaded_bytes / completedDurationSecs)
+                    : 0);
+                const peakSpeed = Math.max(
+                  selProg?.peak_speed_bps ?? 0,
+                  selSamples.length > 0 ? Math.max(...selSamples) : 0,
+                  avgSpeed
+                );
+                const activeConns =
+                  selected.status === "downloading"
+                    ? (selProg?.active_connections ?? 0)
+                    : 0;
+
+                return (
+                  <div className="space-y-2.5">
+                    {/* Inspector Header & Tabs */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab("telemetry")}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            inspectorTab === "telemetry"
+                              ? "bg-cyan-500/20 text-cyan-300"
+                              : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                          }`}
+                        >
+                          Overview &amp; Telemetry
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab("segments")}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            inspectorTab === "segments"
+                              ? "bg-cyan-500/20 text-cyan-300"
+                              : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                          }`}
+                        >
+                          Segments ({selSegs.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInspectorTab("graph")}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
+                            inspectorTab === "graph"
+                              ? "bg-cyan-500/20 text-cyan-300"
+                              : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                          }`}
+                        >
+                          Speed Graph
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                        <span className="rounded-md bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                          {selected.supports_range
+                            ? t.inspector.multiSegment
+                            : t.inspector.singleStream}
+                        </span>
+                        {selected.content_type && (
+                          <span className="hidden truncate font-mono text-[10px] text-slate-400 sm:inline">
+                            {selected.content_type}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="truncate">
-                      <span className="text-slate-500">
-                        {t.inspector.destination}:{" "}
-                      </span>
-                      <span className="font-mono text-slate-300">
-                        {selected.final_path}
-                      </span>
-                    </div>
+
+                    {inspectorTab === "telemetry" && (
+                      <div className="space-y-2.5">
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+                          <MetricBox
+                            label="Current"
+                            value={`${formatBytes(currentSpeed)}/s`}
+                            accent="text-cyan-300"
+                          />
+                          <MetricBox
+                            label="Average"
+                            value={`${formatBytes(avgSpeed)}/s`}
+                            accent="text-emerald-300"
+                          />
+                          <MetricBox
+                            label="Peak"
+                            value={`${formatBytes(peakSpeed)}/s`}
+                            accent="text-sky-300"
+                          />
+                          <MetricBox
+                            label="ETA"
+                            value={
+                              selected.status === "completed"
+                                ? "Done"
+                                : formatEta(selProg?.eta_secs)
+                            }
+                          />
+                          <MetricBox
+                            label="Connections"
+                            value={`${activeConns} / ${selected.max_connections}`}
+                          />
+                          <MetricBox
+                            label="Elapsed"
+                            value={formatDuration(elapsedSecs)}
+                          />
+                          <MetricBox
+                            label="Started"
+                            value={formatTimestamp(selected.created_at)}
+                          />
+                          <MetricBox
+                            label={
+                              selected.status === "completed"
+                                ? "Finished"
+                                : "Updated"
+                            }
+                            value={formatTimestamp(selected.updated_at)}
+                          />
+                        </div>
+
+                        <SegmentBar
+                          segments={selSegs}
+                          totalSize={selected.total_size}
+                          downloadedBytes={selected.downloaded_bytes}
+                          completed={selected.status === "completed"}
+                        />
+
+                        <div className="grid grid-cols-1 gap-1 text-[11px] text-slate-400 sm:grid-cols-2 lg:grid-cols-3">
+                          <div className="truncate">
+                            <span className="text-slate-500">
+                              {t.inspector.sourceUrl}:{" "}
+                            </span>
+                            <span className="font-mono text-slate-300">
+                              {selected.final_url}
+                            </span>
+                          </div>
+                          <div className="truncate">
+                            <span className="text-slate-500">
+                              {t.inspector.destination}:{" "}
+                            </span>
+                            <span className="font-mono text-slate-300">
+                              {selected.final_path}
+                            </span>
+                          </div>
+                          <div className="truncate">
+                            <span className="text-slate-500">ETag / Hash: </span>
+                            <span className="font-mono text-slate-300">
+                              {selected.verified_checksum ??
+                                selected.etag ??
+                                "—"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {inspectorTab === "segments" && (
+                      <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950">
+                        {selSegs.length === 0 ? (
+                          <div className="py-4 text-center text-xs text-slate-500">
+                            Single-stream or sidecar-managed transfer (no split ranges).
+                          </div>
+                        ) : (
+                          <table className="w-full text-left font-mono text-[11px]">
+                            <thead className="sticky top-0 bg-slate-900 font-sans text-[10px] text-slate-400">
+                              <tr>
+                                <th className="px-2.5 py-1.5">#</th>
+                                <th className="px-2.5 py-1.5">Byte Range</th>
+                                <th className="px-2.5 py-1.5">Downloaded</th>
+                                <th className="px-2.5 py-1.5">Size</th>
+                                <th className="px-2.5 py-1.5">Progress</th>
+                                <th className="px-2.5 py-1.5">Status</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                              {selSegs.map((seg) => {
+                                const segLen = Math.max(
+                                  1,
+                                  seg.end - seg.start + 1
+                                );
+                                const segPct = Math.min(
+                                  100,
+                                  Math.round((seg.downloaded / segLen) * 100)
+                                );
+                                return (
+                                  <tr key={seg.id}>
+                                    <td className="px-2.5 py-1 text-slate-400">
+                                      #{seg.id}
+                                    </td>
+                                    <td className="px-2.5 py-1">
+                                      {formatBytes(seg.start)} –{" "}
+                                      {formatBytes(seg.end)}
+                                    </td>
+                                    <td className="px-2.5 py-1 text-cyan-300">
+                                      {formatBytes(seg.downloaded)}
+                                    </td>
+                                    <td className="px-2.5 py-1">
+                                      {formatBytes(segLen)}
+                                    </td>
+                                    <td className="px-2.5 py-1">{segPct}%</td>
+                                    <td className="px-2.5 py-1 font-sans">
+                                      <span
+                                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                                          seg.status === "completed"
+                                            ? "bg-emerald-500/15 text-emerald-300"
+                                            : seg.status === "active"
+                                              ? "bg-cyan-500/15 text-cyan-300"
+                                              : "bg-slate-800 text-slate-400"
+                                        }`}
+                                      >
+                                        {seg.status}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
+                    )}
+
+                    {inspectorTab === "graph" && (
+                      <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-3">
+                        <div className="md:col-span-2">
+                          <SpeedSparkline samples={selSamples} />
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 md:grid-cols-1">
+                          <MetricBox
+                            label="Current Speed"
+                            value={`${formatBytes(currentSpeed)}/s`}
+                            accent="text-cyan-300"
+                          />
+                          <MetricBox
+                            label="Average Speed"
+                            value={`${formatBytes(avgSpeed)}/s`}
+                            accent="text-emerald-300"
+                          />
+                          <MetricBox
+                            label="Peak Speed"
+                            value={`${formatBytes(peakSpeed)}/s`}
+                            accent="text-sky-300"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
-                </div>
-                <div>
-                  <div className="mb-1 text-xs font-semibold text-slate-300">
-                    {t.inspector.speedHistory}
-                  </div>
-                  <SpeedSparkline samples={speedHistory[selected.id] ?? []} />
-                </div>
-              </div>
+                );
+              })()
             ) : (
               <div className="py-2 text-center text-xs text-slate-500">
                 {t.inspector.noSelection}
@@ -909,21 +1127,31 @@ export default function App() {
         <SettingsModal
           locale={locale}
           darkMode={darkMode}
-          globalSpeedLimitBps={engineInfo?.global_speed_limit_bps}
-          autoSort={engineInfo?.auto_sort ?? false}
-          autoExtractZip={engineInfo?.auto_extract_zip ?? false}
-          shutdownOnComplete={engineInfo?.shutdown_on_complete ?? false}
-          proxyUrl={engineInfo?.proxy_url ?? ""}
+          engineInfo={engineInfo}
           scheduledTime={scheduledTime}
           onChangeLocale={setLocale}
           onToggleDark={setDarkMode}
           onSaveSettings={handleSaveSettings}
+          onResetOptimal={handleResetOptimal}
           onClose={() => setShowSettings(false)}
         />
       )}
     </div>
   );
 }
+
+const MetricBox: React.FC<{
+  label: string;
+  value: string;
+  accent?: string;
+}> = ({ label, value, accent = "text-slate-200" }) => (
+  <div className="rounded-xl border border-slate-800/80 bg-slate-950/70 px-2.5 py-1.5">
+    <div className="text-[10px] text-slate-500">{label}</div>
+    <div className={`truncate font-mono text-xs font-semibold ${accent}`}>
+      {value}
+    </div>
+  </div>
+);
 
 const StatusBadge: React.FC<{
   status: DownloadRecord["status"];

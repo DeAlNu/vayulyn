@@ -1,26 +1,35 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   Download,
   Film,
   Layers,
+  ListChecks,
   Loader2,
   Music,
+  Scissors,
   Search,
   ShieldCheck,
   Sparkles,
   X,
+  XCircle,
+  Zap,
 } from "lucide-react";
-import { api, formatBytes } from "../api";
+import { api, formatBytes, formatDuration } from "../api";
 import type {
   AddDownloadPayload,
   ChecksumAlgorithm,
+  FileCategory,
+  GrabbedLink,
   MediaExtractInfo,
   ProbeMetadata,
   SidecarStatus,
+  VerifiedLink,
 } from "../types";
 import { translations, type Locale } from "../i18n";
 
 type ModalTab = "direct" | "media" | "batch";
+type BatchFilter = "downloadable" | "all" | FileCategory;
 
 interface Props {
   locale: Locale;
@@ -75,7 +84,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [probe, setProbe] = useState<ProbeMetadata | null>(null);
   const [probing, setProbing] = useState(false);
 
-  // Video / 1000+ Sites (yt-dlp) state
+  // Video / 1000+ Sites (yt-dlp) state — with Partial Clip & Selective Playlist
   const [mediaUrl, setMediaUrl] = useState(
     initialTab === "media" ? initialUrl : ""
   );
@@ -84,27 +93,62 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [mediaInfo, setMediaInfo] = useState<MediaExtractInfo | null>(null);
   const [selectedFormat, setSelectedFormat] = useState("bestvideo+bestaudio/best");
   const [audioOnly, setAudioOnly] = useState(false);
+  const [clipStart, setClipStart] = useState("");
+  const [clipEnd, setClipEnd] = useState("");
+  const [selectedPlaylistUrls, setSelectedPlaylistUrls] = useState<Set<string>>(
+    new Set()
+  );
 
-  // Batch / LinkGrabber state
+  // JDownloader-Pro Batch / HTML LinkGrabber state
   const [batchText, setBatchText] = useState(initialBatchText);
-  const [expandedUrls, setExpandedUrls] = useState<string[]>([]);
+  const [grabbedLinks, setGrabbedLinks] = useState<GrabbedLink[]>([]);
+  const [verifiedMap, setVerifiedMap] = useState<Record<string, VerifiedLink>>({});
+  const [selectedBatchUrls, setSelectedBatchUrls] = useState<Set<string>>(
+    new Set()
+  );
+  const [batchFilter, setBatchFilter] = useState<BatchFilter>("downloadable");
+  const [verifyingBatch, setVerifyingBatch] = useState(false);
   const [startBatchNow, setStartBatchNow] = useState(true);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const applyGrabbed = (links: GrabbedLink[]) => {
+    setGrabbedLinks(links);
+    setVerifiedMap({});
+    const defaults = new Set(
+      links.filter((l) => l.likely_downloadable).map((l) => l.url)
+    );
+    setSelectedBatchUrls(defaults);
+  };
+
   useEffect(() => {
-    void api.getSidecarStatus().then((status) => {
-      setSidecars(status);
-      if (autoProbe && initialTab === "media" && initialUrl && status.ytdlp_available) {
-        setProbing(true);
-        void api
-          .probeMediaYtdlp(initialUrl)
-          .then(setMediaInfo)
-          .catch((e) => setError(String(e)))
-          .finally(() => setProbing(false));
-      }
-    }).catch(() => {});
+    void api
+      .getSidecarStatus()
+      .then((status) => {
+        setSidecars(status);
+        if (
+          autoProbe &&
+          initialTab === "media" &&
+          initialUrl &&
+          status.ytdlp_available
+        ) {
+          setProbing(true);
+          void api
+            .probeMediaYtdlp(initialUrl)
+            .then((info) => {
+              setMediaInfo(info);
+              if (info.playlist_entries && info.playlist_entries.length > 0) {
+                setSelectedPlaylistUrls(
+                  new Set(info.playlist_entries.map((e) => e.url))
+                );
+              }
+            })
+            .catch((e) => setError(String(e)))
+            .finally(() => setProbing(false));
+        }
+      })
+      .catch(() => {});
 
     if (autoProbe && initialTab === "direct" && initialUrl) {
       const lower = initialUrl.toLowerCase();
@@ -123,8 +167,8 @@ export const AddDownloadModal: React.FC<Props> = ({
 
     if (autoProbe && initialTab === "batch" && initialBatchText) {
       void api
-        .expandBatchUrls(initialBatchText)
-        .then(setExpandedUrls)
+        .extractGrabbedLinks(initialBatchText)
+        .then(applyGrabbed)
         .catch(() => {});
     }
   }, []);
@@ -221,11 +265,25 @@ export const AddDownloadModal: React.FC<Props> = ({
     try {
       const info = await api.probeMediaYtdlp(mediaUrl.trim());
       setMediaInfo(info);
+      if (info.playlist_entries && info.playlist_entries.length > 0) {
+        setSelectedPlaylistUrls(
+          new Set(info.playlist_entries.map((entry) => entry.url))
+        );
+      } else {
+        setSelectedPlaylistUrls(new Set());
+      }
     } catch (err) {
       setError(String(err));
     } finally {
       setProbing(false);
     }
+  };
+
+  const buildClipRange = (): string | null => {
+    const s = clipStart.trim();
+    const e = clipEnd.trim();
+    if (!s && !e) return null;
+    return `${s || "00:00"}-${e || "inf"}`;
   };
 
   const handleDownloadMedia = async (e: React.FormEvent) => {
@@ -234,15 +292,39 @@ export const AddDownloadModal: React.FC<Props> = ({
     setError(null);
     setSubmitting(true);
     try {
+      const clipRange = buildClipRange();
+      const playlist = mediaInfo?.playlist_entries ?? [];
+      if (playlist.length > 0 && selectedPlaylistUrls.size > 0) {
+        const chosen = playlist.filter((entry) =>
+          selectedPlaylistUrls.has(entry.url)
+        );
+        for (const item of chosen) {
+          await api.downloadMediaYtdlp(
+            item.url,
+            item.title,
+            audioOnly ? null : selectedFormat,
+            audioOnly,
+            clipRange,
+            saveDir.trim() || undefined
+          );
+        }
+        onNotify(
+          `Started ${chosen.length} selected playlist item(s) in silent background!`
+        );
+        onClose();
+        return;
+      }
+
       await api.downloadMediaYtdlp(
         mediaUrl.trim(),
         mediaInfo?.title ?? null,
         audioOnly ? null : selectedFormat,
         audioOnly,
+        clipRange,
         saveDir.trim() || undefined
       );
       onNotify(
-        `Started media download: ${mediaInfo?.title ?? mediaUrl.trim()}`
+        `Started media download${clipRange ? ` (clip ${clipRange})` : ""}: ${mediaInfo?.title ?? mediaUrl.trim()}`
       );
       onClose();
     } catch (err) {
@@ -252,31 +334,83 @@ export const AddDownloadModal: React.FC<Props> = ({
     }
   };
 
-  const handleExpandBatch = async () => {
+  const handleParseBatch = async (overrideText?: string) => {
+    const raw = overrideText ?? batchText;
     setError(null);
     try {
-      const urls = await api.expandBatchUrls(batchText);
-      setExpandedUrls(urls);
-      if (urls.length === 0) {
-        setError("No valid http(s) URLs found in the text.");
+      const links = await api.extractGrabbedLinks(raw);
+      applyGrabbed(links);
+      if (links.length === 0) {
+        setError("No valid HTTP/HTTPS URLs found in the pasted text/HTML.");
       }
     } catch (err) {
       setError(String(err));
     }
   };
 
+  const visibleBatchLinks = useMemo(() => {
+    return grabbedLinks.filter((item) => {
+      const verified = verifiedMap[item.url];
+      const cat = verified ? verified.category : item.category;
+      if (batchFilter === "all") return true;
+      if (batchFilter === "downloadable") return item.likely_downloadable;
+      return cat === batchFilter;
+    });
+  }, [grabbedLinks, verifiedMap, batchFilter]);
+
+  const handleVerifyAllBatch = async () => {
+    const urlsToVerify = visibleBatchLinks.map((l) => l.url);
+    if (urlsToVerify.length === 0) return;
+    setVerifyingBatch(true);
+    setError(null);
+    try {
+      const results = await api.verifyBatchUrls(urlsToVerify);
+      const nextMap: Record<string, VerifiedLink> = { ...verifiedMap };
+      for (const r of results) {
+        nextMap[r.url] = r;
+      }
+      setVerifiedMap(nextMap);
+      // Automatically uncheck any confirmed-offline links so batch never fails needlessly!
+      setSelectedBatchUrls((prev) => {
+        const next = new Set(prev);
+        for (const r of results) {
+          if (!r.online) next.delete(r.url);
+        }
+        return next;
+      });
+      const onlineCount = results.filter((r) => r.online).length;
+      onNotify(
+        `Verified ${results.length} link(s): ${onlineCount} Online, ${results.length - onlineCount} Offline/Error.`
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setVerifyingBatch(false);
+    }
+  };
+
+  const selectedBatchTotalBytes = useMemo(() => {
+    let total = 0;
+    for (const u of selectedBatchUrls) {
+      const v = verifiedMap[u];
+      if (v?.content_length) total += v.content_length;
+    }
+    return total;
+  }, [selectedBatchUrls, verifiedMap]);
+
   const handleQueueBatch = async () => {
-    if (expandedUrls.length === 0) return;
+    const urls = Array.from(selectedBatchUrls);
+    if (urls.length === 0) return;
     setSubmitting(true);
     setError(null);
     try {
       const added = await api.addBatchDownloads(
-        expandedUrls,
+        urls,
         saveDir.trim() || undefined,
         connections,
         startBatchNow
       );
-      onNotify(`Queued ${added.length} downloads from Batch LinkGrabber!`);
+      onNotify(`Queued ${added.length} verified download(s) from LinkGrabber!`);
       onClose();
     } catch (err) {
       setError(String(err));
@@ -285,9 +419,29 @@ export const AddDownloadModal: React.FC<Props> = ({
     }
   };
 
+  const toggleBatchUrl = (target: string) => {
+    setSelectedBatchUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(target)) next.delete(target);
+      else next.add(target);
+      return next;
+    });
+  };
+
+  const togglePlaylistUrl = (target: string) => {
+    setSelectedPlaylistUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(target)) next.delete(target);
+      else next.add(target);
+      return next;
+    });
+  };
+
+  const playlistEntries = mediaInfo?.playlist_entries ?? [];
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+      <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
         {/* Header + Tabs */}
         <div className="border-b border-slate-800 px-5 pt-4 pb-3">
           <div className="flex items-center justify-between">
@@ -337,7 +491,7 @@ export const AddDownloadModal: React.FC<Props> = ({
               }`}
             >
               <Film className="h-3.5 w-3.5" />
-              Video (1,000+ Sites)
+              Video / Playlist / Clip
             </button>
             <button
               type="button"
@@ -352,7 +506,12 @@ export const AddDownloadModal: React.FC<Props> = ({
               }`}
             >
               <Layers className="h-3.5 w-3.5" />
-              Batch / LinkGrabber
+              Batch LinkGrabber Pro
+              {grabbedLinks.length > 0 && (
+                <span className="rounded-full bg-cyan-500/25 px-1.5 text-[10px] font-bold text-cyan-200">
+                  {grabbedLinks.length}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -412,6 +571,11 @@ export const AddDownloadModal: React.FC<Props> = ({
                       • {probe.content_type}
                     </span>
                   )}
+                  {probe.etag && (
+                    <span className="truncate font-mono text-[10px] text-slate-400">
+                      • ETag {probe.etag}
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -450,7 +614,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                   <input
                     type="range"
                     min={1}
-                    max={16}
+                    max={32}
                     value={connections}
                     onChange={(e) => setConnections(Number(e.target.value))}
                     className="mt-1.5 w-full accent-cyan-400"
@@ -512,7 +676,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Custom Headers (optional, `Key: Value` per line)
+                    Custom Headers (optional, <code>Key: Value</code> per line)
                   </label>
                   <textarea
                     rows={2}
@@ -577,7 +741,7 @@ export const AddDownloadModal: React.FC<Props> = ({
 
               <div>
                 <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                  Video / Audio Page URL (YouTube, TikTok, Instagram, Twitch, 1,000+ sites)
+                  Video / Playlist / Audio URL (YouTube, TikTok, Instagram, Twitch, 1,000+ sites)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -585,12 +749,14 @@ export const AddDownloadModal: React.FC<Props> = ({
                     required
                     value={mediaUrl}
                     onChange={(e) => setMediaUrl(e.target.value)}
-                    placeholder="https://www.youtube.com/watch?v=..."
+                    placeholder="https://www.youtube.com/watch?v=... or playlist URL"
                     className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
                   />
                   <button
                     type="button"
-                    disabled={probing || !mediaUrl.trim() || !sidecars?.ytdlp_available}
+                    disabled={
+                      probing || !mediaUrl.trim() || !sidecars?.ytdlp_available
+                    }
                     onClick={handleProbeMedia}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
                   >
@@ -613,12 +779,76 @@ export const AddDownloadModal: React.FC<Props> = ({
                     <div className="mt-0.5 text-xs text-slate-400">
                       {mediaInfo.uploader ?? "Unknown channel"}
                       {mediaInfo.duration_secs
-                        ? ` • ${Math.floor(mediaInfo.duration_secs / 60)}m ${mediaInfo.duration_secs % 60}s`
+                        ? ` • ${formatDuration(mediaInfo.duration_secs)}`
+                        : ""}
+                      {playlistEntries.length > 0
+                        ? ` • Playlist (${playlistEntries.length} items)`
                         : ""}
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  {/* Selective Playlist Checklist */}
+                  {playlistEntries.length > 0 && (
+                    <div className="space-y-2 rounded-xl border border-cyan-500/30 bg-slate-900/90 p-2.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300">
+                          <ListChecks className="h-3.5 w-3.5" />
+                          Selective Playlist ({selectedPlaylistUrls.size} /{" "}
+                          {playlistEntries.length} selected)
+                        </span>
+                        <div className="flex gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedPlaylistUrls(
+                                new Set(playlistEntries.map((e) => e.url))
+                              )
+                            }
+                            className="text-cyan-400 hover:underline"
+                          >
+                            All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedPlaylistUrls(new Set())}
+                            className="text-slate-400 hover:underline"
+                          >
+                            None
+                          </button>
+                        </div>
+                      </div>
+                      <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+                        {playlistEntries.map((entry) => (
+                          <label
+                            key={entry.url}
+                            className="flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-2.5 py-1.5 text-xs hover:bg-slate-800/70"
+                          >
+                            <div className="flex min-w-0 items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={selectedPlaylistUrls.has(entry.url)}
+                                onChange={() => togglePlaylistUrl(entry.url)}
+                                className="accent-cyan-400"
+                              />
+                              <span className="font-mono text-[10px] text-slate-500">
+                                #{entry.index}
+                              </span>
+                              <span className="truncate text-slate-200">
+                                {entry.title}
+                              </span>
+                            </div>
+                            {entry.duration_secs ? (
+                              <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                                {formatDuration(entry.duration_secs)}
+                              </span>
+                            ) : null}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-4">
                     <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
                       <input
                         type="checkbox"
@@ -634,7 +864,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                   {!audioOnly && (
                     <div>
                       <label className="mb-1 block text-xs font-medium text-slate-400">
-                        Quality / Format
+                        Stream / Quality Selection (Video+Audio, Video-Only, or Audio-Only)
                       </label>
                       <select
                         value={selectedFormat}
@@ -645,18 +875,56 @@ export const AddDownloadModal: React.FC<Props> = ({
                           Best Available Video + Audio (Auto)
                         </option>
                         <option value="best[height<=1080]">
-                          Up to 1080p Full HD
+                          Up to 1080p Full HD (Combined)
                         </option>
-                        <option value="best[height<=720]">Up to 720p HD</option>
-                        {mediaInfo.formats.slice(0, 20).map((f) => (
-                          <option key={f.format_id} value={f.format_id}>
-                            [{f.format_id}] {f.resolution} ({f.ext}) {f.note}{" "}
-                            {f.filesize ? `— ${formatBytes(f.filesize)}` : ""}
-                          </option>
-                        ))}
+                        <option value="best[height<=720]">
+                          Up to 720p HD (Combined)
+                        </option>
+                        <option value="bestvideo">
+                          Best Video-Only Stream (No Audio)
+                        </option>
+                        {mediaInfo.formats.slice(0, 25).map((f) => {
+                          const kindTag =
+                            f.has_video && f.has_audio
+                              ? "V+A"
+                              : f.has_video
+                                ? "Video Only"
+                                : "Audio Only";
+                          return (
+                            <option key={f.format_id} value={f.format_id}>
+                              [{f.format_id}] {kindTag} • {f.resolution} ({f.ext}){" "}
+                              {f.note}{" "}
+                              {f.filesize ? `— ${formatBytes(f.filesize)}` : ""}
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
                   )}
+
+                  {/* Partial Clip Range */}
+                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+                      <Scissors className="h-3.5 w-3.5 text-cyan-400" />
+                      Partial Clip Time Range (optional — download only a specific section)
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={clipStart}
+                        onChange={(e) => setClipStart(e.target.value)}
+                        placeholder="Start (e.g. 00:30)"
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                      />
+                      <input
+                        type="text"
+                        value={clipEnd}
+                        onChange={(e) => setClipEnd(e.target.value)}
+                        placeholder="End (e.g. 02:15)"
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                      />
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -685,12 +953,19 @@ export const AddDownloadModal: React.FC<Props> = ({
                 <button
                   type="submit"
                   disabled={
-                    submitting || !mediaUrl.trim() || !sidecars?.ytdlp_available
+                    submitting ||
+                    !mediaUrl.trim() ||
+                    !sidecars?.ytdlp_available ||
+                    (playlistEntries.length > 0 && selectedPlaylistUrls.size === 0)
                   }
                   className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-50"
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  {submitting ? "Downloading Media..." : "Download Video / Audio"}
+                  {playlistEntries.length > 0
+                    ? `Download ${selectedPlaylistUrls.size} Selected Video(s)`
+                    : buildClipRange()
+                      ? `Download Clip (${buildClipRange()})`
+                      : "Download Video / Audio"}
                 </button>
               </div>
             </form>
@@ -700,19 +975,24 @@ export const AddDownloadModal: React.FC<Props> = ({
             <div className="space-y-3.5">
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Paste URLs, clipboard text, or IDM batch patterns (e.g.{" "}
-                  <code>https://site.com/part_[01..10].zip</code>)
+                  Paste raw HTML (<code>&lt;a href="..."&gt;</code>), JSON, Markdown, clipboard text, or IDM patterns (<code>part_[01..10].zip</code>)
                 </label>
                 <textarea
-                  rows={5}
+                  rows={4}
                   value={batchText}
                   onChange={(e) => setBatchText(e.target.value)}
-                  placeholder="https://cdn.example.com/archive_[01..05].zip&#10;https://cdn.example.com/readme.pdf"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData("text");
+                    if (pasted && pasted.includes("http")) {
+                      setTimeout(() => void handleParseBatch(pasted), 60);
+                    }
+                  }}
+                  placeholder='<a href="https://cdn.example.com/archive_[01..05].zip">Part</a>&#10;https://cdn.example.com/manual.pdf'
+                  className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-[11px] text-slate-100 outline-none focus:border-cyan-500"
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="inline-flex items-center gap-2 text-xs text-slate-300">
                   <input
                     type="checkbox"
@@ -720,28 +1000,213 @@ export const AddDownloadModal: React.FC<Props> = ({
                     onChange={(e) => setStartBatchNow(e.target.checked)}
                     className="accent-cyan-400"
                   />
-                  Start downloading immediately (uncheck to wait for Scheduler)
+                  Start immediately (uncheck to queue for Scheduler)
                 </label>
-                <button
-                  type="button"
-                  onClick={handleExpandBatch}
-                  disabled={!batchText.trim()}
-                  className="rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-3.5 py-1.5 text-xs font-semibold text-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50"
-                >
-                  Parse & Expand Links
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleParseBatch()}
+                    disabled={!batchText.trim()}
+                    className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    Deep Parse HTML / Links
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleVerifyAllBatch()}
+                    disabled={verifyingBatch || visibleBatchLinks.length === 0}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    {verifyingBatch ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    )}
+                    {verifyingBatch
+                      ? "Verifying Live..."
+                      : `Verify & Validate (${visibleBatchLinks.length})`}
+                  </button>
+                </div>
               </div>
 
-              {expandedUrls.length > 0 && (
-                <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px] text-slate-300">
-                  <div className="mb-1 font-sans text-xs font-semibold text-emerald-400">
-                    Found {expandedUrls.length} URL(s):
-                  </div>
-                  {expandedUrls.map((u) => (
-                    <div key={u} className="truncate">
-                      • {u}
+              {grabbedLinks.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3">
+                  {/* Category Filter Pills & Selection Controls */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-1">
+                      {(
+                        [
+                          "downloadable",
+                          "all",
+                          "Videos",
+                          "Archives",
+                          "Programs",
+                          "Documents",
+                          "Audio",
+                          "Images",
+                        ] as BatchFilter[]
+                      ).map((flt) => (
+                        <button
+                          key={flt}
+                          type="button"
+                          onClick={() => setBatchFilter(flt)}
+                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold transition ${
+                            batchFilter === flt
+                              ? "bg-cyan-500/25 text-cyan-300"
+                              : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {flt === "downloadable"
+                            ? "Downloadable"
+                            : flt === "all"
+                              ? `All (${grabbedLinks.length})`
+                              : flt}
+                        </button>
+                      ))}
                     </div>
-                  ))}
+
+                    <div className="flex items-center gap-2 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedBatchUrls(
+                            new Set(visibleBatchLinks.map((l) => l.url))
+                          )
+                        }
+                        className="text-cyan-400 hover:underline"
+                      >
+                        Select Visible
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSelectedBatchUrls(
+                            new Set(
+                              visibleBatchLinks
+                                .filter((l) => verifiedMap[l.url]?.online)
+                                .map((l) => l.url)
+                            )
+                          )
+                        }
+                        className="text-emerald-400 hover:underline"
+                      >
+                        Online Only
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedBatchUrls(new Set())}
+                        className="text-slate-400 hover:underline"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* LinkGrabber Verification Table */}
+                  <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-800/80">
+                    <table className="w-full text-left text-[11px]">
+                      <thead className="sticky top-0 bg-slate-900 text-[10px] text-slate-400">
+                        <tr>
+                          <th className="w-7 px-2 py-1.5"></th>
+                          <th className="px-2 py-1.5">Filename / URL</th>
+                          <th className="px-2 py-1.5">Category</th>
+                          <th className="px-2 py-1.5">Size</th>
+                          <th className="px-2 py-1.5">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60">
+                        {visibleBatchLinks.map((item) => {
+                          const v = verifiedMap[item.url];
+                          const checked = selectedBatchUrls.has(item.url);
+                          const displayName = v?.filename || item.guessed_filename;
+                          const displayCat = v?.category || item.category;
+                          return (
+                            <tr
+                              key={item.url}
+                              onClick={() => toggleBatchUrl(item.url)}
+                              className={`cursor-pointer transition ${
+                                checked
+                                  ? "bg-cyan-950/25 hover:bg-cyan-950/40"
+                                  : "hover:bg-slate-900/80"
+                              }`}
+                            >
+                              <td
+                                className="px-2 py-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleBatchUrl(item.url)}
+                                  className="accent-cyan-400"
+                                />
+                              </td>
+                              <td className="max-w-[260px] px-2 py-1.5">
+                                <div className="truncate font-medium text-slate-200">
+                                  {displayName}
+                                </div>
+                                <div className="truncate font-mono text-[10px] text-slate-500">
+                                  {item.url}
+                                </div>
+                              </td>
+                              <td className="px-2 py-1.5 text-slate-400">
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">
+                                  {displayCat}
+                                </span>
+                              </td>
+                              <td className="px-2 py-1.5 font-mono text-slate-300">
+                                {v ? formatBytes(v.content_length) : "—"}
+                              </td>
+                              <td className="px-2 py-1.5">
+                                {v ? (
+                                  v.online ? (
+                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                      <CheckCircle2 className="h-3 w-3" />
+                                      Online
+                                      {v.supports_range && (
+                                        <Zap className="h-2.5 w-2.5 text-cyan-300" />
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300"
+                                      title={v.error ?? "Unreachable"}
+                                    >
+                                      <XCircle className="h-3 w-3" />
+                                      Offline
+                                    </span>
+                                  )
+                                ) : item.likely_downloadable ? (
+                                  <span className="text-[10px] text-slate-400">
+                                    Unchecked
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-amber-400/80">
+                                    Web Asset
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      Selected:{" "}
+                      <strong className="text-cyan-300">
+                        {selectedBatchUrls.size}
+                      </strong>{" "}
+                      / {grabbedLinks.length} links
+                    </span>
+                    {selectedBatchTotalBytes > 0 && (
+                      <span className="font-mono text-emerald-300">
+                        Verified Total: {formatBytes(selectedBatchTotalBytes)}
+                      </span>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -758,11 +1223,11 @@ export const AddDownloadModal: React.FC<Props> = ({
                 <button
                   type="button"
                   onClick={handleQueueBatch}
-                  disabled={submitting || expandedUrls.length === 0}
+                  disabled={submitting || selectedBatchUrls.size === 0}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-50"
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Queue {expandedUrls.length} Download(s)
+                  Queue {selectedBatchUrls.size} Selected Download(s)
                 </button>
               </div>
             </div>

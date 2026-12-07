@@ -183,4 +183,44 @@
     },
     { passive: true }
   );
+
+  // JDownloader-Pro DOM Link Collector: extracts resolved absolute URLs from selection or full page
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg.type !== "COLLECT_PAGE_LINKS") return false;
+    const urls = new Set();
+
+    const addResolved = (raw) => {
+      if (!raw || typeof raw !== "string") return;
+      try {
+        const abs = new URL(raw, window.location.href).href;
+        if (/^https?:\/\//i.test(abs)) urls.add(abs);
+      } catch {
+        // Ignore invalid relative URLs
+      }
+    };
+
+    let rootNodes = [document];
+    if (msg.selectionOnly) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0) {
+        const frag = sel.getRangeAt(0).cloneContents();
+        rootNodes = [frag];
+      }
+    }
+
+    for (const root of rootNodes) {
+      root.querySelectorAll?.("a[href]").forEach((el) => addResolved(el.getAttribute("href")));
+      root.querySelectorAll?.("video[src], audio[src], source[src]").forEach((el) =>
+        addResolved(el.getAttribute("src"))
+      );
+      root.querySelectorAll?.("[data-download-url], [data-url], [data-href]").forEach((el) => {
+        addResolved(el.getAttribute("data-download-url"));
+        addResolved(el.getAttribute("data-url"));
+        addResolved(el.getAttribute("data-href"));
+      });
+    }
+
+    sendResponse({ rawText: Array.from(urls).join("\n"), count: urls.size });
+    return true;
+  });
 })();

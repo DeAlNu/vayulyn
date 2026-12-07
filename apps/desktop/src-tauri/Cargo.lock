@@ -4231,7 +4231,7 @@ dependencies = [
 
 [[package]]
 name = "vayulyn-core"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes",
  "blake3",
@@ -4254,7 +4254,7 @@ dependencies = [
 
 [[package]]
 name = "vayulyn-desktop"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",

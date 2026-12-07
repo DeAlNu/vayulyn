@@ -132,6 +132,18 @@ pub struct SidecarStatus {
     pub ytdlp_path: Option<String>,
 }
 
+/// Applies Windows `CREATE_NO_WINDOW` (`0x0800_0000`) so background helper tools
+/// (`yt-dlp`, `ffmpeg`, `shutdown`) NEVER flash a black CMD console window over the GUI.
+#[cfg(windows)]
+pub fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+pub fn hide_console_window(_cmd: &mut Command) {}
+
 /// Resolves a binary either inside `local_bin_dir` (e.g. `%LOCALAPPDATA%\Vayulyn\bin`) or on `PATH`.
 #[must_use]
 pub fn resolve_tool_binary(bin_name: &str, local_bin_dir: Option<&Path>) -> Option<PathBuf> {
@@ -150,11 +162,10 @@ pub fn resolve_tool_binary(bin_name: &str, local_bin_dir: Option<&Path>) -> Opti
     } else {
         "--version"
     };
-    if Command::new(bin_name)
-        .arg(check_arg)
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
+    let mut cmd = Command::new(bin_name);
+    cmd.arg(check_arg);
+    hide_console_window(&mut cmd);
+    if cmd.output().is_ok_and(|o| o.status.success()) {
         return Some(PathBuf::from(bin_name));
     }
     None
@@ -185,6 +196,16 @@ pub struct MediaFormatOption {
     pub has_audio: bool,
 }
 
+/// Single selectable video item inside a playlist (`--flat-playlist`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaylistEntry {
+    pub index: usize,
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub duration_secs: Option<u64>,
+}
+
 /// Extracted metadata for a media page URL (1,000+ supported sites via `yt-dlp`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaExtractInfo {
@@ -194,9 +215,13 @@ pub struct MediaExtractInfo {
     pub thumbnail: Option<String>,
     pub webpage_url: String,
     pub formats: Vec<MediaFormatOption>,
+    #[serde(default)]
+    pub playlist_entries: Vec<PlaylistEntry>,
 }
 
-/// Runs `yt-dlp --dump-single-json --no-playlist` to extract available video/audio formats.
+/// Runs `yt-dlp --dump-single-json` (hidden console!) to extract available video/audio formats
+/// or selectable playlist items.
+#[allow(clippy::too_many_lines)]
 pub async fn probe_ytdlp_media(
     url: String,
     local_bin_dir: Option<PathBuf>,
@@ -209,9 +234,15 @@ pub async fn probe_ytdlp_media(
             ))
         })?;
 
-        let out = Command::new(bin)
-            .args(["--dump-single-json", "--no-playlist", "--no-warnings", &url])
-            .output()?;
+        let is_playlist_url = url.contains("list=") || url.contains("/playlist");
+        let mut cmd = Command::new(&bin);
+        if is_playlist_url {
+            cmd.args(["--dump-single-json", "--flat-playlist", "--no-warnings", &url]);
+        } else {
+            cmd.args(["--dump-single-json", "--no-playlist", "--no-warnings", &url]);
+        }
+        hide_console_window(&mut cmd);
+        let out = cmd.output()?;
 
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -292,6 +323,46 @@ pub async fn probe_ytdlp_media(
         }
         formats.reverse();
 
+        let mut playlist_entries = Vec::new();
+        if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
+            for (idx, item) in entries.iter().enumerate() {
+                let id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let entry_title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let entry_url = item.get("url").and_then(|v| v.as_str()).map_or_else(
+                    || {
+                        if id.is_empty() {
+                            webpage_url.clone()
+                        } else {
+                            format!("https://www.youtube.com/watch?v={id}")
+                        }
+                    },
+                    |u| {
+                        if u.starts_with("http://") || u.starts_with("https://") {
+                            u.to_string()
+                        } else {
+                            format!("https://www.youtube.com/watch?v={u}")
+                        }
+                    },
+                );
+                let dur = item.get("duration").and_then(serde_json::Value::as_u64);
+                playlist_entries.push(PlaylistEntry {
+                    index: idx + 1,
+                    id,
+                    title: entry_title,
+                    url: entry_url,
+                    duration_secs: dur,
+                });
+            }
+        }
+
         Ok(MediaExtractInfo {
             title,
             uploader,
@@ -299,6 +370,7 @@ pub async fn probe_ytdlp_media(
             thumbnail,
             webpage_url,
             formats,
+            playlist_entries,
         })
     })
     .await
@@ -407,12 +479,14 @@ fn parse_mm_ss(raw: &str) -> Option<u64> {
     }
 }
 
-/// Streams a `yt-dlp` download line-by-line, invoking `on_progress` for live UI updates,
-/// and returns the final saved media file path on disk.
+/// Streams a `yt-dlp` download line-by-line (zero console window!), supporting optional
+/// partial time-range clipping (`clip_range`, e.g., `"00:30-02:15"`), and invokes `on_progress`.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_ytdlp_media_streaming<F>(
     url: String,
     format_spec: Option<String>,
     audio_only: bool,
+    clip_range: Option<String>,
     save_dir: PathBuf,
     local_bin_dir: Option<PathBuf>,
     mut on_progress: F,
@@ -433,6 +507,7 @@ where
         std::fs::create_dir_all(&save_dir)?;
 
         let mut cmd = Command::new(bin);
+        hide_console_window(&mut cmd);
         cmd.args([
             "--newline",
             "--progress",
@@ -454,6 +529,16 @@ where
                     cmd.arg("--ffmpeg-location").arg(parent);
                 }
             }
+        }
+
+        if let Some(section) = clip_range.filter(|s| !s.trim().is_empty()) {
+            let trimmed = section.trim();
+            let spec = if trimmed.starts_with('*') {
+                trimmed.to_string()
+            } else {
+                format!("*{trimmed}")
+            };
+            cmd.args(["--download-sections", &spec]);
         }
 
         if audio_only {
@@ -517,6 +602,7 @@ pub async fn download_ytdlp_media(
         std::fs::create_dir_all(&save_dir)?;
 
         let mut cmd = Command::new(bin);
+        hide_console_window(&mut cmd);
         cmd.args(["--no-playlist", "--no-warnings", "-P"])
             .arg(&save_dir)
             .args(["-o", "%(title)s.%(ext)s"]);
@@ -564,7 +650,9 @@ pub async fn remux_ts_to_mp4_if_available(
         let desired_mp4 = input_ts.with_extension("mp4");
         let output_mp4 = resolve_non_colliding_path(&desired_mp4);
 
-        let status = Command::new(ffmpeg)
+        let mut cmd = Command::new(ffmpeg);
+        hide_console_window(&mut cmd);
+        let status = cmd
             .args(["-y", "-i"])
             .arg(&input_ts)
             .args(["-c", "copy", "-movflags", "+faststart"])
@@ -596,7 +684,9 @@ pub async fn mux_video_and_audio_if_available(
             return Ok(saved);
         };
         let target = resolve_non_colliding_path(&final_dest);
-        let status = Command::new(ffmpeg)
+        let mut cmd = Command::new(ffmpeg);
+        hide_console_window(&mut cmd);
+        let status = cmd
             .args(["-y", "-i"])
             .arg(&video_part)
             .args(["-i"])
@@ -624,15 +714,16 @@ pub async fn mux_video_and_audio_if_available(
 pub fn schedule_system_shutdown() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("shutdown")
-            .args([
-                "/s",
-                "/t",
-                "60",
-                "/c",
-                "Vayulyn: all queued downloads completed.",
-            ])
-            .spawn()?;
+        let mut cmd = Command::new("shutdown");
+        hide_console_window(&mut cmd);
+        cmd.args([
+            "/s",
+            "/t",
+            "60",
+            "/c",
+            "Vayulyn: all queued downloads completed.",
+        ])
+        .spawn()?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -645,7 +736,9 @@ pub fn schedule_system_shutdown() -> Result<()> {
 pub fn cancel_system_shutdown() -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("shutdown").arg("/a").spawn();
+        let mut cmd = Command::new("shutdown");
+        hide_console_window(&mut cmd);
+        let _ = cmd.arg("/a").spawn();
     }
     #[cfg(target_os = "linux")]
     {

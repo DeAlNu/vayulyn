@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 use vayulyn_core::{DownloadEngine, DownloadRequest};
 
 pub const COMPANION_PORT: u16 = 47_892;
-const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterceptPayload {

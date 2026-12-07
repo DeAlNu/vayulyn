@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+### Added & Fixed (Silent Execution, Pro Telemetry, Partial Downloads & JDownloader-Pro HTML LinkGrabber)
+- **Zero CMD Window Popup on Windows (`CREATE_NO_WINDOW`):** Applied `std::os::windows::process::CommandExt::creation_flags(0x0800_0000)` across every child process (`yt-dlp.exe`, `ffmpeg.exe`, `shutdown.exe`, `cmd /C start`) with `#![forbid(unsafe_code)]`, completely eliminating black terminal pop-ups during video downloads, probing, muxing, and file launch.
+- **Pro Transfer Inspector & Live Technical Telemetry:** Added a 3-tab bottom inspector (**Overview & Telemetry** | **Segments Table** | **Speed Graph**) tracking **Current Speed**, **Average Speed**, **Peak Speed**, **ETA**, **Active / Max Connections**, **Elapsed Time**, **Started At**, **Finished At**, **Content-Type**, **ETag / Checksum**, and a live per-segment byte-range progress table.
+- **Configurable Engine Performance Tuning + Optimal Defaults:** Expanded `SettingsModal` and `settings.json` to configure Max Concurrent Downloads (`3`), Default Connections/File (`8`), Min Dynamic Split Size (`512 KiB`), Max Retries/Segment (`6`), Connect Timeout (`20s`), and Read Timeout (`30s`), plus a 1-click **Optimal Defaults** reset button.
+- **Selective & Partial Media Downloads:** Added **Partial Clip Time Range** (`--download-sections`, e.g., `00:30-02:15`), Video+Audio / Video-Only / Audio-Only stream choices, and **Selective Playlist Checkboxes** (`--flat-playlist`) so users can pick individual videos from a playlist.
+- **Auto-Detect Download Sensitivity Slider (`0%–100%`) in MV3 Extension:** Added a granular sensitivity slider (`0%` Manual, `25%` Rare/Conservative, `50%` Optimal Default, `75%` Aggressive, `100%` Catch-All) plus custom excluded domains and 1-click **"Grab All Page Links"** DOM extraction.
+- **JDownloader-Pro HTML/JSON/Markdown Deep LinkGrabber & Live Link Verifier:** Rewrote `vayulyn-core::batch` (`extract_grabbed_links`, `verify_batch_urls`) to extract and unescape links from copied raw HTML (`href`, `src`, `data-url`, `&amp;`), JSON (`\/`), Markdown, and IDM patterns, classify categories, filter web noise (`.css`/`.js`), and concurrently probe Online/Offline status, true filenames, file sizes, and multi-segment support before selectively queuing downloads.
+
 ## [0.6.0] - 2026-12-07
 
 ### Fixed & Improved (Seamless Browser Integration & Live Video Queue)

@@ -190,3 +190,61 @@ input:checked + .slider {
 input:checked + .slider::before {
   transform: translateX(16px);
 }
+
+.range-slider {
+  width: 100%;
+  accent-color: #22d3ee;
+  cursor: pointer;
+  margin: 4px 0;
+}
+
+.range-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9px;
+  color: #64748b;
+  margin-bottom: 4px;
+}
+
+.hint {
+  font-size: 10px;
+  color: #94a3b8;
+  line-height: 1.35;
+}
+
+.text-input {
+  width: 100%;
+  background: #020617;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  color: #cbd5e1;
+  font-size: 11px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.text-input:focus {
+  border-color: #22d3ee;
+}
+
+.action-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.btn-secondary {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 6px 8px;
+  cursor: pointer;
+}
+
+.btn-secondary:hover {
+  border-color: #22d3ee;
+  color: #38bdf8;
+}
