@@ -1,0 +1,108 @@
+export type DownloadStatus =
+  | "queued"
+  | "probing"
+  | "downloading"
+  | "verifying"
+  | "paused"
+  | "completed"
+  | "failed"
+  | "link_expired";
+
+export type SegmentStatus = "pending" | "active" | "completed";
+
+export type ChecksumAlgorithm = "sha256" | "blake3";
+
+export interface ExpectedChecksum {
+  algorithm: ChecksumAlgorithm;
+  hex_digest: string;
+}
+
+export interface Segment {
+  id: number;
+  start: number;
+  end: number;
+  downloaded: number;
+  status: SegmentStatus;
+}
+
+export interface DownloadRecord {
+  id: string;
+  url: string;
+  final_url: string;
+  referrer_page_url?: string | null;
+  save_dir: string;
+  filename: string;
+  part_path: string;
+  final_path: string;
+  total_size?: number | null;
+  downloaded_bytes: number;
+  supports_range: boolean;
+  etag?: string | null;
+  last_modified?: string | null;
+  content_type?: string | null;
+  status: DownloadStatus;
+  error_message?: string | null;
+  headers: Record<string, string>;
+  max_connections: number;
+  speed_limit_bps?: number | null;
+  expected_checksum?: ExpectedChecksum | null;
+  verified_checksum?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProbeMetadata {
+  final_url: string;
+  filename: string;
+  content_length?: number | null;
+  supports_range: boolean;
+  etag?: string | null;
+  last_modified?: string | null;
+  content_type?: string | null;
+}
+
+export interface DownloadProgress {
+  download_id: string;
+  downloaded_bytes: number;
+  total_size?: number | null;
+  speed_bps: number;
+  eta_secs?: number | null;
+  active_connections: number;
+  segments: Segment[];
+}
+
+export type DownloadEvent =
+  | { type: "added"; record: DownloadRecord }
+  | {
+      type: "state_changed";
+      download_id: string;
+      status: DownloadStatus;
+      error_message?: string | null;
+    }
+  | ({ type: "progress" } & DownloadProgress)
+  | {
+      type: "completed";
+      download_id: string;
+      final_path: string;
+      verified_checksum?: string | null;
+    }
+  | { type: "removed"; download_id: string };
+
+export interface AddDownloadPayload {
+  url: string;
+  save_dir?: string;
+  filename?: string;
+  referrer_page_url?: string;
+  headers: Record<string, string>;
+  max_connections?: number;
+  speed_limit_bps?: number;
+  expected_checksum?: ExpectedChecksum;
+}
+
+export interface EngineInfo {
+  version: string;
+  default_download_dir: string;
+  database_path: string;
+  global_speed_limit_bps?: number | null;
+  default_max_connections: number;
+}

@@ -5,6 +5,7 @@
 
 # Node / Frontend / Tauri (Phase 1+)
 node_modules/
+.npm-cache/
 dist/
 dist-ssr/
 *.local
