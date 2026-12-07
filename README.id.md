@@ -7,12 +7,14 @@
 *Download manager generasi baru yang aman secara memori (*memory-safe*) dan lintas platform, dibangun dengan Rust + Tauri v2 — dirancang untuk menutup seluruh celah teknis, keamanan, dan keterbatasan platform dari download manager lawas.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Status: Pengembangan Aktif](https://img.shields.io/badge/Status-Fase%200%20%E2%86%92%20Alpha-emerald.svg)](#peta-jalan-roadmap)
+[![Rilis Terbaru](https://img.shields.io/github/v/release/DeAlNu/vayulyn?color=06b6d4&label=Rilis)](https://github.com/DeAlNu/vayulyn/releases/latest)
 [![Core: Rust](https://img.shields.io/badge/Core-Rust-orange.svg)](https://www.rust-lang.org/)
 [![UI: Tauri v2 + React](https://img.shields.io/badge/App-Tauri%20v2-24C8DB.svg)](https://v2.tauri.app/)
 [![CI](https://github.com/DeAlNu/vayulyn/actions/workflows/ci.yml/badge.svg)](https://github.com/DeAlNu/vayulyn/actions/workflows/ci.yml)
 
 [English 🇬🇧](README.md) | **Bahasa Indonesia**
+
+[⬇️ Unduh Rilis Terbaru (Installer Windows & CLI)](https://github.com/DeAlNu/vayulyn/releases/latest)
 
 </div>
 
@@ -61,11 +63,12 @@ Detail desain teknis lengkap tersedia di [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Peta Jalan (Roadmap)
 
-- [x] **Fase 0 — Fondasi:** Monorepo workspace, `vayulyn-core` (*dynamic bisection* & *security-first filename sanitizer*), dokumentasi dwibahasa (EN/ID), dan pipeline CI.
-- [ ] **Fase 1 — MVP Desktop Windows:** Engine asinkron HTTP/1.1–2 (`tokio` + `reqwest`), *zero-assembly disk writer*, *crash-safe resume* berbasis SQLite WAL, dan antarmuka Tauri v2 + React/Tailwind (Dark/Light, EN/ID, visualisasi segmen *real-time*).
-- [ ] **Fase 2 — Setara IDM (Browser & Media):** Ekstensi Browser Manifest V3 + `stdio` Native Messaging Host, *sniffer* HLS (`.m3u8`) & DASH (`.mpd`) + muxer FFmpeg, Penjadwal Antrean (*Queue Scheduler*), *Speed Limiter*, dan *One-Click Smart Link Refresh*.
-- [ ] **Fase 3 — Melampaui IDM:** *Adaptive AIMD Concurrency*, HTTP/3 (QUIC), verifikasi *checksum* otomatis (SHA-256 / BLAKE3), plugin `yt-dlp`, dukungan BitTorrent/Magnet, dan otomasi pasca-unduh (*hooks*).
-- [ ] **Fase 4 — Ekspansi Lintas Platform:** Aplikasi Android (*Scoped Storage*, *Share-Sheet*, *Foreground Service*), paket Linux (AppImage, `.deb`, `.rpm`), serta sinkronisasi LAN Desktop ↔ Android.
+- [x] **M0 — Fondasi:** Monorepo workspace, *security-first filename sanitizer*, dokumentasi dwibahasa (EN/ID), dan pipeline CI.
+- [x] **M1 — Production Core Engine (`v0.1.0`):** Engine asinkron HTTP/1.1–2 (`tokio` + `reqwest`), *Dynamic Bisection* bebas *race-condition*, *Zero-Assembly `.vayulyn.part` writer*, *crash-safe resume* SQLite WAL, *Adaptive AIMD*, verifikasi SHA-256/BLAKE3, CLI produksi, serta 9 skenario *E2E torture test*.
+- [x] **M2 & M3 — Aplikasi Desktop Windows & Rilis Pertama (`v0.1.0`):** UI Tauri v2 + React/TS/Tailwind (Gelap/Terang, EN/ID, visualisasi segmen *real-time*, grafik kecepatan, *System Tray*, Pembaruan Link 1-Klik) + rilis GitHub otomatis (`.msi`, NSIS `.exe`, CLI `.zip`/`.tar.gz`, `SHA256SUMS`).
+- [ ] **M4 — Setara IDM (`v0.2.0`):** Ekstensi Browser Manifest V3 + `stdio` Native Messaging Host, *sniffer* HLS (`.m3u8`) & DASH (`.mpd`) + muxer FFmpeg.
+- [ ] **M5 — Melampaui IDM (`v0.3.0`):** HTTP/3 (QUIC), plugin `yt-dlp`, dukungan BitTorrent/Magnet, otomasi pasca-unduh (*hooks*), paket Winget/Scoop.
+- [ ] **M6 — Ekspansi Lintas Platform (`v1.0.0`):** Aplikasi Android (`.apk`, *Scoped Storage*, *Share-Sheet*, *Foreground Service*), paket Linux (AppImage, `.deb`, `.rpm`), dan sinkronisasi LAN Desktop ↔ Android.
 
 ---
 
@@ -75,17 +78,22 @@ Detail desain teknis lengkap tersedia di [ARCHITECTURE.md](ARCHITECTURE.md).
 - [Rust](https://www.rust-lang.org/tools/install) (stable, edisi 2021+)
 - Git
 
-### Build & Uji Core Engine
+### Build & Uji Lokal
 
 ```bash
 git clone https://github.com/DeAlNu/vayulyn.git
 cd vayulyn
 
-# Jalankan unit test (Dynamic Bisection & Filename Sanitizer)
+# Jalankan seluruh 15 unit test + 9 E2E torture test
 cargo test --workspace
 
-# Jalankan demo CLI
-cargo run -p vayulyn-cli
+# Unduh berkas langsung dari terminal
+cargo run -p vayulyn-cli -- download https://example.com/file.zip -c 8
+
+# Jalankan Aplikasi Desktop Windows (Tauri v2)
+cd apps/desktop
+npm ci
+npm run tauri dev
 ```
 
 ---

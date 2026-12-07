@@ -7,12 +7,14 @@
 *A next-generation, memory-safe, cross-platform download manager engineered in Rust + Tauri v2 — built to close the technical, security, and platform gaps of legacy download managers.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Status: Active Development](https://img.shields.io/badge/Status-Phase%200%20%E2%86%92%20Alpha-emerald.svg)](#roadmap)
+[![Release](https://img.shields.io/github/v/release/DeAlNu/vayulyn?color=06b6d4&label=Release)](https://github.com/DeAlNu/vayulyn/releases/latest)
 [![Core: Rust](https://img.shields.io/badge/Core-Rust-orange.svg)](https://www.rust-lang.org/)
 [![UI: Tauri v2 + React](https://img.shields.io/badge/App-Tauri%20v2-24C8DB.svg)](https://v2.tauri.app/)
 [![CI](https://github.com/DeAlNu/vayulyn/actions/workflows/ci.yml/badge.svg)](https://github.com/DeAlNu/vayulyn/actions/workflows/ci.yml)
 
 **English** | [Bahasa Indonesia 🇮🇩](README.id.md)
+
+[⬇️ Download Latest Release (Windows Installer & CLI)](https://github.com/DeAlNu/vayulyn/releases/latest)
 
 </div>
 
@@ -61,11 +63,12 @@ Read the full technical design in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Roadmap
 
-- [x] **Phase 0 — Foundation:** Monorepo workspace, `vayulyn-core` dynamic bisection & security-first filename sanitizer, bilingual docs, CI pipeline.
-- [ ] **Phase 1 — Windows Desktop MVP:** Async HTTP/1.1–2 segmented engine (`tokio` + `reqwest`), zero-assembly disk writer, SQLite WAL crash-safe resume, Tauri v2 + React/Tailwind UI (Dark/Light, EN/ID, live segment visualizer).
-- [ ] **Phase 2 — IDM Parity:** Manifest V3 Browser Extension + `stdio` Native Messaging Host, HLS (`.m3u8`) / DASH (`.mpd`) sniffer + FFmpeg muxer, Queue Scheduler, Speed Limiter, One-Click Smart Link Refresh.
-- [ ] **Phase 3 — Beyond IDM:** Adaptive AIMD concurrency, HTTP/3 (QUIC), Auto Checksum (SHA-256 / BLAKE3), `yt-dlp` plugin, BitTorrent/Magnet support, post-download automation hooks.
-- [ ] **Phase 4 — Cross-Platform Expansion:** Android app (Scoped Storage, Share-Sheet capture, Foreground Service), Linux packaging (AppImage, `.deb`, `.rpm`), and Desktop ↔ Android LAN sync.
+- [x] **M0 — Foundation:** Monorepo workspace, security-first filename sanitizer, bilingual docs, CI pipeline.
+- [x] **M1 — Production Core Engine (`v0.1.0`):** Async HTTP/1.1–2 engine (`tokio` + `reqwest`), race-free Dynamic Bisection, Zero-Assembly `.vayulyn.part` writer, SQLite WAL crash-safe resume, Adaptive AIMD concurrency, SHA-256/BLAKE3 verification, CLI, and 9-scenario E2E torture test suite.
+- [x] **M2 & M3 — Windows Desktop App & First Release (`v0.1.0`):** Tauri v2 + React/TS/Tailwind UI (Dark/Light, EN/ID, live segment visualizer, speed sparkline, system tray, One-Click Smart Link Refresh) + automated GitHub Releases (`.msi`, NSIS `.exe`, CLI `.zip`/`.tar.gz`, `SHA256SUMS`).
+- [ ] **M4 — IDM Parity (`v0.2.0`):** Manifest V3 Browser Extension + `stdio` Native Messaging Host, HLS (`.m3u8`) / DASH (`.mpd`) sniffer + FFmpeg muxer.
+- [ ] **M5 — Beyond IDM (`v0.3.0`):** HTTP/3 (QUIC), `yt-dlp` plugin, BitTorrent/Magnet support, post-download automation hooks, Winget/Scoop packages.
+- [ ] **M6 — Cross-Platform Expansion (`v1.0.0`):** Android app (`.apk`, Scoped Storage, Share-Sheet capture, Foreground Service), Linux desktop packages (AppImage, `.deb`, `.rpm`), and Desktop ↔ Android LAN sync.
 
 ---
 
@@ -75,17 +78,22 @@ Read the full technical design in [ARCHITECTURE.md](ARCHITECTURE.md).
 - [Rust](https://www.rust-lang.org/tools/install) (stable, edition 2021+)
 - Git
 
-### Build & Test the Core Engine
+### Build & Test Locally
 
 ```bash
 git clone https://github.com/DeAlNu/vayulyn.git
 cd vayulyn
 
-# Run unit tests (Dynamic Bisection & Filename Sanitizer)
+# Run all 15 unit tests + 9 E2E torture tests
 cargo test --workspace
 
-# Run the CLI demo
-cargo run -p vayulyn-cli
+# Download a file from the terminal
+cargo run -p vayulyn-cli -- download https://example.com/file.zip -c 8
+
+# Run the Windows Desktop App (Tauri v2)
+cd apps/desktop
+npm ci
+npm run tauri dev
 ```
 
 ---
