@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-07
+
+### Added & Fixed (Resilient Format Fallback, 1-Click FFmpeg Auto-Install & Persistent Diagnostics Console)
+- **Fixed `Requested format is not available` on Modern YouTube (`hooks.rs`, `AddDownloadModal.tsx`):** Replaced strict single-stream format selection with a resilient fallback chain (`best[ext=mp4]/best/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b`) plus an automatic native-default retry if a requested format is missing, and upgraded 1080p/720p presets to support adaptive-only videos.
+- **1-Click `FFmpeg` Auto-Installer (`install_ffmpeg_sidecar`):** Added built-in 1-click download & safe extraction of official `ffmpeg.exe` + `ffprobe.exe` into `%LOCALAPPDATA%\Vayulyn\bin` right from the Video tab and Settings modal — unlocking lossless 1080p/4K MP4 muxing, MP3 extraction, HLS remuxing, and partial clipping with zero manual setup.
+- **Persistent Rotating Diagnostics Logger & Live Log Console (`diagnostics.rs`, `App.tsx`):**
+  - Writes structured logs (`INFO`/`WARN`/`ERROR`/`DEBUG` + component + raw stderr details) to `%LOCALAPPDATA%\Vayulyn\logs\vayulyn.log` (auto-rotates at 5 MiB).
+  - Added a live **Logs** tab in the bottom inspector with level filters, search box, error counter badge, 1-click **Copy Report** (Markdown snapshot of OS, sidecars, settings, and last 80 logs), **Open Log Folder**, and global frontend error forwarding.
+- **Real Retry for Failed/Paused `yt-dlp` Downloads:** Clicking Play/Retry on a failed or paused `media-*` row now re-runs the saved `MediaJobSpec` instead of only checking SQLite.
+
 ## [0.7.1] - 2026-12-07
 
 ### Fixed (Duplicate Video Downloads, Real Process Cancel & No-FFmpeg MP4 Fallback)

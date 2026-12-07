@@ -90,6 +90,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   );
   const [sidecars, setSidecars] = useState<SidecarStatus | null>(null);
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<MediaExtractInfo | null>(null);
   const [selectedFormat, setSelectedFormat] = useState("bestvideo+bestaudio/best");
   const [audioOnly, setAudioOnly] = useState(false);
@@ -270,6 +271,20 @@ export const AddDownloadModal: React.FC<Props> = ({
       setError(String(err));
     } finally {
       setInstallingYtdlp(false);
+    }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    setError(null);
+    setInstallingFfmpeg(true);
+    try {
+      const updated = await api.installFfmpegSidecar();
+      setSidecars(updated);
+      onNotify("FFmpeg installed cleanly into Vayulyn bin! 1080p/4K MP4 muxing enabled.");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setInstallingFfmpeg(false);
     }
   };
 
@@ -886,9 +901,22 @@ export const AddDownloadModal: React.FC<Props> = ({
                         : "Extract Audio Only (M4A)"}
                     </label>
                     {sidecars && !sidecars.ffmpeg_available && (
-                      <span className="text-[10px] text-amber-300/90">
-                        Single-file MP4 mode (install FFmpeg for 1080p/4K merge)
-                      </span>
+                      <button
+                        type="button"
+                        disabled={installingFfmpeg}
+                        onClick={() => void handleInstallFfmpeg()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                        title="Download official FFmpeg into Vayulyn bin for lossless 1080p/4K MP4 merging & MP3 extraction"
+                      >
+                        {installingFfmpeg ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3 w-3" />
+                        )}
+                        {installingFfmpeg
+                          ? "Installing FFmpeg..."
+                          : "1-Click Install FFmpeg (1080p/4K MP4 Merge)"}
+                      </button>
                     )}
                   </div>
 
@@ -905,11 +933,11 @@ export const AddDownloadModal: React.FC<Props> = ({
                         <option value="bestvideo+bestaudio/best">
                           Best Available Video + Audio (Auto)
                         </option>
-                        <option value="best[height<=1080]">
-                          Up to 1080p Full HD (Combined)
+                        <option value="bestvideo[height<=1080]+bestaudio/best[height<=1080]/best">
+                          Up to 1080p Full HD
                         </option>
-                        <option value="best[height<=720]">
-                          Up to 720p HD (Combined)
+                        <option value="bestvideo[height<=720]+bestaudio/best[height<=720]/best">
+                          Up to 720p HD
                         </option>
                         <option value="bestvideo">
                           Best Video-Only Stream (No Audio)

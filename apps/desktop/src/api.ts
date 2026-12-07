@@ -7,6 +7,7 @@ import type {
   EngineInfo,
   EngineSettingsPayload,
   GrabbedLink,
+  LogEntry,
   MediaExtractInfo,
   ProbeMetadata,
   Segment,
@@ -76,8 +77,20 @@ export const api = {
   resetOptimalSettings: () => invoke<EngineInfo>("reset_optimal_settings"),
   getSidecarStatus: () => invoke<SidecarStatus>("get_sidecar_status"),
   installYtdlpSidecar: () => invoke<SidecarStatus>("install_ytdlp_sidecar"),
+  installFfmpegSidecar: () => invoke<SidecarStatus>("install_ffmpeg_sidecar"),
   probeMediaYtdlp: (url: string) =>
     invoke<MediaExtractInfo>("probe_media_ytdlp", { url }),
+  getRecentLogs: (limit = 300) =>
+    invoke<LogEntry[]>("get_recent_logs", { limit }),
+  clearLogs: () => invoke<void>("clear_logs"),
+  logFrontendEvent: (
+    level: string,
+    component: string,
+    message: string,
+    details?: string
+  ) => invoke<void>("log_frontend_event", { level, component, message, details }),
+  getDiagnosticReport: () => invoke<string>("get_diagnostic_report"),
+  openLogFolder: () => invoke<void>("open_log_folder"),
   downloadMediaYtdlp: (
     url: string,
     title: string | null,
@@ -125,6 +138,8 @@ export const api = {
     listen<string>("vayulyn://batch-grab", (evt) => handler(evt.payload)),
   onToast: (handler: (msg: string) => void): Promise<UnlistenFn> =>
     listen<string>("vayulyn://toast", (evt) => handler(evt.payload)),
+  onLog: (handler: (entry: LogEntry) => void): Promise<UnlistenFn> =>
+    listen<LogEntry>("vayulyn://log", (evt) => handler(evt.payload)),
 };
 
 export function formatBytes(bytes?: number | null): string {

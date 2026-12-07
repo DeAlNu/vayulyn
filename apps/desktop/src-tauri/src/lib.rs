@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod companion;
+mod diagnostics;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use diagnostics::{DiagnosticsLogger, LogEntry, LogLevel};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -25,8 +27,9 @@ use vayulyn_core::{
     hls::download_hls_stream,
     hooks::{
         auto_sort_file, cancel_system_shutdown, detect_sidecars, download_ytdlp_media_streaming,
-        extract_zip_safe, hide_console_window, probe_ytdlp_media, remux_ts_to_mp4_if_available,
-        schedule_system_shutdown, MediaCancelHandle, MediaExtractInfo, SidecarStatus,
+        extract_ffmpeg_binaries_from_zip, extract_zip_safe, hide_console_window, probe_ytdlp_media,
+        remux_ts_to_mp4_if_available, schedule_system_shutdown, MediaCancelHandle,
+        MediaExtractInfo, SidecarStatus,
     },
     sanitizer::sanitize_filename,
     DownloadEngine, DownloadEvent, DownloadProgress, DownloadRecord, DownloadRequest,
@@ -102,6 +105,15 @@ struct AutomationFlags {
     shutdown_on_complete: AtomicBool,
 }
 
+#[derive(Clone)]
+struct MediaJobSpec {
+    url: String,
+    format_spec: Option<String>,
+    audio_only: bool,
+    clip_range: Option<String>,
+    save_dir: PathBuf,
+}
+
 struct ActiveMediaJob {
     dedup_key: String,
     cancel: MediaCancelHandle,
@@ -114,8 +126,10 @@ struct AppState {
     settings_lock: std::sync::Mutex<PersistedSettings>,
     automation: Arc<AutomationFlags>,
     active_media: Arc<std::sync::Mutex<HashMap<String, ActiveMediaJob>>>,
+    media_specs: Arc<std::sync::Mutex<HashMap<String, MediaJobSpec>>>,
     media_semaphore: Arc<Semaphore>,
     media_seq: AtomicU64,
+    logger: DiagnosticsLogger,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +137,7 @@ struct EngineInfo {
     version: String,
     default_download_dir: String,
     database_path: String,
+    log_file_path: String,
     global_speed_limit_bps: Option<u64>,
     max_concurrent_downloads: usize,
     default_max_connections: usize,
@@ -175,6 +190,7 @@ fn build_engine_info(state: &AppState) -> EngineInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         default_download_dir: cfg.default_download_dir.to_string_lossy().into_owned(),
         database_path: cfg.database_path.to_string_lossy().into_owned(),
+        log_file_path: state.logger.log_file().to_string_lossy().into_owned(),
         global_speed_limit_bps: persisted.global_speed_limit_bps,
         max_concurrent_downloads: persisted.max_concurrent_downloads,
         default_max_connections: persisted.default_max_connections,
@@ -376,7 +392,25 @@ async fn pause_download(
 }
 
 #[tauri::command]
-fn resume_download(state: State<'_, AppState>, download_id: String) -> Result<(), String> {
+fn resume_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<(), String> {
+    if download_id.starts_with("media-") {
+        let spec = state
+            .media_specs
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&download_id).cloned())
+            .ok_or_else(|| "Media job metadata not found for retry.".to_string())?;
+        state.logger.info(
+            "ytdlp",
+            format!("Retrying media download {download_id}: {}", spec.url),
+        );
+        spawn_media_worker(app, &state, download_id, spec)?;
+        return Ok(());
+    }
     state
         .engine
         .start_background(&download_id)
@@ -423,6 +457,12 @@ async fn delete_download(
                 job.cancel.cancel();
             }
         }
+        if let Ok(mut specs) = state.media_specs.lock() {
+            specs.remove(&download_id);
+        }
+        state
+            .logger
+            .info("ytdlp", format!("Removed media download {download_id}"));
         let _ = app.emit("vayulyn://event", DownloadEvent::Removed { download_id });
         return Ok(());
     }
@@ -563,6 +603,9 @@ async fn install_ytdlp_sidecar(state: State<'_, AppState>) -> Result<SidecarStat
         "yt-dlp",
     );
 
+    state
+        .logger
+        .info("system", format!("Installing official yt-dlp from {url}"));
     let target_bin = state.local_bin_dir.join(fname);
     if target_bin.exists() {
         let _ = std::fs::remove_file(&target_bin);
@@ -571,13 +614,77 @@ async fn install_ytdlp_sidecar(state: State<'_, AppState>) -> Result<SidecarStat
     let mut req = DownloadRequest::new(url);
     req.save_dir = Some(state.local_bin_dir.clone());
     req.filename = Some(fname.to_string());
-    let _ = state
-        .engine
-        .download_now(req)
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Err(err) = state.engine.download_now(req).await {
+        state
+            .logger
+            .error("system", "Failed to install yt-dlp", Some(err.to_string()));
+        return Err(err.to_string());
+    }
 
-    Ok(detect_sidecars(Some(&state.local_bin_dir)))
+    let status = detect_sidecars(Some(&state.local_bin_dir));
+    state.logger.info(
+        "system",
+        format!("yt-dlp installed cleanly: {:?}", status.ytdlp_path),
+    );
+    Ok(status)
+}
+
+#[tauri::command]
+async fn install_ffmpeg_sidecar(state: State<'_, AppState>) -> Result<SidecarStatus, String> {
+    #[cfg(windows)]
+    let url = "https://github.com/yt-dlp/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip";
+    #[cfg(not(windows))]
+    return Err("Auto-install FFmpeg is currently Windows-only; install via your system package manager (apt/brew).".to_string());
+
+    #[cfg(windows)]
+    {
+        state.logger.info(
+            "system",
+            format!("Downloading official yt-dlp FFmpeg build from {url}"),
+        );
+        let zip_name = "ffmpeg-master-latest-win64-gpl.zip";
+        let zip_path = state.local_bin_dir.join(zip_name);
+        if zip_path.exists() {
+            let _ = std::fs::remove_file(&zip_path);
+        }
+
+        let mut req = DownloadRequest::new(url);
+        req.save_dir = Some(state.local_bin_dir.clone());
+        req.filename = Some(zip_name.to_string());
+        let downloaded = match state.engine.download_now(req).await {
+            Ok(rec) => rec.final_path,
+            Err(err) => {
+                state.logger.error(
+                    "system",
+                    "Failed to download FFmpeg archive",
+                    Some(err.to_string()),
+                );
+                return Err(err.to_string());
+            }
+        };
+
+        state.logger.info(
+            "system",
+            "Extracting ffmpeg.exe & ffprobe.exe into Vayulyn bin...",
+        );
+        if let Err(err) =
+            extract_ffmpeg_binaries_from_zip(downloaded, state.local_bin_dir.clone()).await
+        {
+            state.logger.error(
+                "system",
+                "Failed to extract FFmpeg archive",
+                Some(err.to_string()),
+            );
+            return Err(err.to_string());
+        }
+
+        let status = detect_sidecars(Some(&state.local_bin_dir));
+        state.logger.info(
+            "system",
+            format!("FFmpeg installed cleanly: {:?}", status.ffmpeg_path),
+        );
+        Ok(status)
+    }
 }
 
 #[tauri::command]
@@ -585,48 +692,59 @@ async fn probe_media_ytdlp(
     state: State<'_, AppState>,
     url: String,
 ) -> Result<MediaExtractInfo, String> {
-    probe_ytdlp_media(url, Some(state.local_bin_dir.clone()))
-        .await
-        .map_err(|e| e.to_string())
+    state
+        .logger
+        .info("ytdlp", format!("Probing media URL: {url}"));
+    match probe_ytdlp_media(url.clone(), Some(state.local_bin_dir.clone())).await {
+        Ok(info) => {
+            state.logger.info(
+                "ytdlp",
+                format!(
+                    "Probed '{}' ({} formats, {} playlist entries)",
+                    info.title,
+                    info.formats.len(),
+                    info.playlist_entries.len()
+                ),
+            );
+            Ok(info)
+        }
+        Err(err) => {
+            state.logger.error(
+                "ytdlp",
+                format!("Media probe failed for {url}"),
+                Some(err.to_string()),
+            );
+            Err(err.to_string())
+        }
+    }
 }
 
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-fn download_media_ytdlp(
+fn spawn_media_worker(
     app: AppHandle,
-    state: State<'_, AppState>,
-    url: String,
-    title: Option<String>,
-    format_spec: Option<String>,
-    audio_only: bool,
-    clip_range: Option<String>,
-    save_dir: Option<String>,
-) -> Result<String, String> {
-    let normalized_url = url.trim().to_string();
+    state: &AppState,
+    dl_id: String,
+    spec: MediaJobSpec,
+) -> Result<(), String> {
     let dedup_key = format!(
         "{}|{}|{}|{}",
-        normalized_url,
-        format_spec.as_deref().unwrap_or("").trim(),
-        audio_only,
-        clip_range.as_deref().unwrap_or("").trim()
-    );
-
-    let seq = state.media_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    let dl_id = format!(
-        "media-{}-{seq}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis())
+        spec.url,
+        spec.format_spec.as_deref().unwrap_or("").trim(),
+        spec.audio_only,
+        spec.clip_range.as_deref().unwrap_or("").trim()
     );
     let cancel_handle = MediaCancelHandle::new();
 
-    // Hard deduplication: never spawn duplicate yt-dlp processes for the exact same media!
     {
         let mut guard = state
             .active_media
             .lock()
             .map_err(|_| "active media registry lock poisoned".to_string())?;
         if guard.values().any(|j| j.dedup_key == dedup_key) {
+            state.logger.warn(
+                "ytdlp",
+                format!("Blocked duplicate media download request: {}", spec.url),
+                None,
+            );
             return Err("This video is already downloading or queued.".to_string());
         }
         guard.insert(
@@ -638,66 +756,21 @@ fn download_media_ytdlp(
         );
     }
 
-    let dir = save_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
     let local_bin = state.local_bin_dir.clone();
-    let display_ext = if audio_only { "mp3" } else { "mp4" };
-    let clip_suffix = clip_range
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|r| format!(" [{}]", r.replace(':', "-")))
-        .unwrap_or_default();
-    let safe_title = sanitize_filename(
-        &title
-            .filter(|s| !s.trim().is_empty())
-            .map(|t| format!("{t}{clip_suffix}"))
-            .unwrap_or_else(|| format!("video{clip_suffix}.{display_ext}")),
-    );
-    let now = chrono::Utc::now();
-    let initial_path = dir.join(&safe_title);
-
-    let initial_rec = DownloadRecord {
-        id: dl_id.clone(),
-        url: normalized_url.clone(),
-        final_url: normalized_url.clone(),
-        referrer_page_url: Some(normalized_url.clone()),
-        save_dir: dir.clone(),
-        filename: safe_title,
-        part_path: initial_path.clone(),
-        final_path: initial_path,
-        total_size: None,
-        downloaded_bytes: 0,
-        supports_range: true,
-        etag: None,
-        last_modified: None,
-        content_type: Some(if audio_only {
-            "audio/mpeg".to_string()
-        } else {
-            "video/mp4".to_string()
-        }),
-        status: DownloadStatus::Queued,
-        error_message: None,
-        headers: BTreeMap::new(),
-        max_connections: 1,
-        speed_limit_bps: None,
-        expected_checksum: None,
-        verified_checksum: None,
-        created_at: now,
-        updated_at: now,
-    };
-
-    let _ = app.emit(
-        "vayulyn://event",
-        DownloadEvent::Added {
-            record: Box::new(initial_rec),
-        },
-    );
-
-    let emit_id = dl_id.clone();
+    let emit_id = dl_id;
     let active_media = Arc::clone(&state.active_media);
     let media_sem = Arc::clone(&state.media_semaphore);
+    let logger = state.logger.clone();
+
+    let sidecars = detect_sidecars(Some(&local_bin));
+    logger.info(
+        "ytdlp",
+        format!(
+            "Queued media job {emit_id}: url={} format={:?} audio_only={} clip={:?} ffmpeg={}",
+            spec.url, spec.format_spec, spec.audio_only, spec.clip_range, sidecars.ffmpeg_available
+        ),
+    );
+
     tauri::async_runtime::spawn(async move {
         let Ok(_permit) = media_sem.acquire_owned().await else {
             return;
@@ -725,11 +798,11 @@ fn download_media_ytdlp(
         let peak_speed = Arc::new(AtomicU64::new(0));
         let peak_ref = Arc::clone(&peak_speed);
         let result = download_ytdlp_media_streaming(
-            normalized_url,
-            format_spec,
-            audio_only,
-            clip_range,
-            dir,
+            spec.url.clone(),
+            spec.format_spec,
+            spec.audio_only,
+            spec.clip_range,
+            spec.save_dir,
             Some(local_bin),
             Some(cancel_handle.clone()),
             move |p| {
@@ -779,11 +852,20 @@ fn download_media_ytdlp(
         }
 
         if cancel_handle.is_cancelled() {
+            logger.info("ytdlp", format!("Media job {emit_id} cancelled by user"));
             return;
         }
 
         match result {
             Ok(final_path) => {
+                logger.info(
+                    "ytdlp",
+                    format!(
+                        "Completed media job {emit_id} in {}s -> {}",
+                        started.elapsed().as_secs(),
+                        final_path.display()
+                    ),
+                );
                 let _ = app.emit(
                     "vayulyn://event",
                     DownloadEvent::Completed {
@@ -794,6 +876,11 @@ fn download_media_ytdlp(
                 );
             }
             Err(err) => {
+                logger.error(
+                    "ytdlp",
+                    format!("Media job {emit_id} failed for {}", spec.url),
+                    Some(err.to_string()),
+                );
                 let _ = app.emit(
                     "vayulyn://event",
                     DownloadEvent::StateChanged {
@@ -806,7 +893,194 @@ fn download_media_ytdlp(
         }
     });
 
+    Ok(())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn download_media_ytdlp(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    title: Option<String>,
+    format_spec: Option<String>,
+    audio_only: bool,
+    clip_range: Option<String>,
+    save_dir: Option<String>,
+) -> Result<String, String> {
+    let normalized_url = url.trim().to_string();
+    let seq = state.media_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let dl_id = format!(
+        "media-{}-{seq}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    );
+
+    let dir = save_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.engine.config().default_download_dir.clone());
+    let spec = MediaJobSpec {
+        url: normalized_url.clone(),
+        format_spec,
+        audio_only,
+        clip_range: clip_range.clone(),
+        save_dir: dir.clone(),
+    };
+
+    // Check dedup & spawn worker BEFORE emitting Added so duplicate calls never add ghost rows.
+    spawn_media_worker(app.clone(), &state, dl_id.clone(), spec.clone())?;
+    if let Ok(mut specs) = state.media_specs.lock() {
+        specs.insert(dl_id.clone(), spec);
+    }
+
+    let display_ext = if audio_only { "mp3" } else { "mp4" };
+    let clip_suffix = clip_range
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" [{}]", r.replace(':', "-")))
+        .unwrap_or_default();
+    let safe_title = sanitize_filename(
+        &title
+            .filter(|s| !s.trim().is_empty())
+            .map(|t| format!("{t}{clip_suffix}"))
+            .unwrap_or_else(|| format!("video{clip_suffix}.{display_ext}")),
+    );
+    let now = chrono::Utc::now();
+    let initial_path = dir.join(&safe_title);
+
+    let initial_rec = DownloadRecord {
+        id: dl_id.clone(),
+        url: normalized_url.clone(),
+        final_url: normalized_url.clone(),
+        referrer_page_url: Some(normalized_url),
+        save_dir: dir,
+        filename: safe_title,
+        part_path: initial_path.clone(),
+        final_path: initial_path,
+        total_size: None,
+        downloaded_bytes: 0,
+        supports_range: true,
+        etag: None,
+        last_modified: None,
+        content_type: Some(if audio_only {
+            "audio/mpeg".to_string()
+        } else {
+            "video/mp4".to_string()
+        }),
+        status: DownloadStatus::Queued,
+        error_message: None,
+        headers: BTreeMap::new(),
+        max_connections: 1,
+        speed_limit_bps: None,
+        expected_checksum: None,
+        verified_checksum: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let _ = app.emit(
+        "vayulyn://event",
+        DownloadEvent::Added {
+            record: Box::new(initial_rec),
+        },
+    );
+
     Ok(dl_id)
+}
+
+#[tauri::command]
+fn get_recent_logs(state: State<'_, AppState>, limit: Option<usize>) -> Vec<LogEntry> {
+    state.logger.recent(limit.unwrap_or(250))
+}
+
+#[tauri::command]
+fn clear_logs(state: State<'_, AppState>) {
+    state.logger.clear_memory();
+}
+
+#[tauri::command]
+fn log_frontend_event(
+    state: State<'_, AppState>,
+    level: String,
+    component: String,
+    message: String,
+    details: Option<String>,
+) {
+    let lvl = match level.to_ascii_uppercase().as_str() {
+        "ERROR" => LogLevel::Error,
+        "WARN" => LogLevel::Warn,
+        "DEBUG" => LogLevel::Debug,
+        _ => LogLevel::Info,
+    };
+    state.logger.record(lvl, &component, message, details);
+}
+
+#[tauri::command]
+fn get_diagnostic_report(state: State<'_, AppState>) -> String {
+    let info = build_engine_info(&state);
+    let sidecars = detect_sidecars(Some(&state.local_bin_dir));
+    let ytdlp_str = if sidecars.ytdlp_available {
+        format!(
+            "Ready (`{}`)",
+            sidecars.ytdlp_path.as_deref().unwrap_or("PATH")
+        )
+    } else {
+        "Not installed".to_string()
+    };
+    let ffmpeg_str = if sidecars.ffmpeg_available {
+        format!(
+            "Ready (`{}`)",
+            sidecars.ffmpeg_path.as_deref().unwrap_or("PATH")
+        )
+    } else {
+        "Not installed".to_string()
+    };
+    let settings_summary = format!(
+        "max_concurrent={}, default_conns={}, min_split_kib={}, retries={}, timeouts={}s/{}s, proxy={}",
+        info.max_concurrent_downloads,
+        info.default_max_connections,
+        info.min_split_kib,
+        info.max_retries_per_segment,
+        info.connect_timeout_secs,
+        info.read_timeout_secs,
+        info.proxy_url.as_deref().unwrap_or("system")
+    );
+    state.logger.build_report(
+        &info.version,
+        &info.default_download_dir,
+        &ytdlp_str,
+        &ffmpeg_str,
+        &settings_summary,
+    )
+}
+
+#[tauri::command]
+fn open_log_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.logger.log_dir().to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -931,7 +1205,7 @@ fn save_persisted_settings(path: &std::path::Path, settings: &PersistedSettings)
     }
 }
 
-fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PersistedSettings) {
+fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PathBuf, PersistedSettings) {
     let download_dir = dirs::download_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Vayulyn");
@@ -955,14 +1229,28 @@ fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PersistedSettings) {
         proxy_url: persisted.proxy_url.clone(),
         ..EngineConfig::default()
     };
-    (cfg, bin_dir, settings_path, persisted)
+    (cfg, data_dir, bin_dir, settings_path, persisted)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (cfg, local_bin_dir, settings_path, persisted) = default_paths();
+    let (cfg, data_dir, local_bin_dir, settings_path, persisted) = default_paths();
     let default_dir = cfg.default_download_dir.clone();
     let max_media_concurrent = cfg.max_concurrent_downloads.clamp(1, 16);
+    let logger = DiagnosticsLogger::new(&data_dir);
+    let sidecars_boot = detect_sidecars(Some(&local_bin_dir));
+    logger.info(
+        "system",
+        format!(
+            "Vayulyn v{} starting (os={}, yt-dlp={}, ffmpeg={}, max_concurrent={}, default_conns={})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            sidecars_boot.ytdlp_available,
+            sidecars_boot.ffmpeg_available,
+            max_media_concurrent,
+            persisted.default_max_connections
+        ),
+    );
     let engine = DownloadEngine::new(cfg).expect("failed to initialize Vayulyn core engine");
     let automation = Arc::new(AutomationFlags {
         auto_sort: AtomicBool::new(persisted.auto_sort),
@@ -973,6 +1261,8 @@ pub fn run() {
     let event_engine = engine.clone();
     let companion_engine = engine.clone();
     let post_automation = Arc::clone(&automation);
+    let setup_logger = logger.clone();
+    let event_logger = logger.clone();
 
     tauri::Builder::default()
         .manage(AppState {
@@ -982,18 +1272,72 @@ pub fn run() {
             settings_lock: std::sync::Mutex::new(persisted),
             automation,
             active_media: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            media_specs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             media_semaphore: Arc::new(Semaphore::new(max_media_concurrent)),
             media_seq: AtomicU64::new(0),
+            logger,
         })
         .setup(move |app| {
+            setup_logger.attach_app(app.handle().clone());
             let _ = setup_tray(app.handle());
-            companion::spawn_companion_bridge(companion_engine, app.handle().clone());
+            companion::spawn_companion_bridge(
+                companion_engine,
+                app.handle().clone(),
+                setup_logger.clone(),
+            );
 
             let app_handle = app.handle().clone();
             let mut rx = event_engine.subscribe();
             let hook_engine = event_engine.clone();
             tauri::async_runtime::spawn(async move {
                 while let Ok(evt) = rx.recv().await {
+                    match &evt {
+                        DownloadEvent::Added { record } => {
+                            event_logger.info(
+                                "engine",
+                                format!(
+                                    "Added download {}: {} ({})",
+                                    record.id, record.filename, record.url
+                                ),
+                            );
+                        }
+                        DownloadEvent::StateChanged {
+                            download_id,
+                            status,
+                            error_message,
+                        } => {
+                            if matches!(
+                                status,
+                                DownloadStatus::Failed | DownloadStatus::LinkExpired
+                            ) {
+                                event_logger.error(
+                                    "engine",
+                                    format!("Download {download_id} changed state to {status:?}"),
+                                    error_message.clone(),
+                                );
+                            } else {
+                                event_logger.debug(
+                                    "engine",
+                                    format!("Download {download_id} -> {status:?}"),
+                                    error_message.clone(),
+                                );
+                            }
+                        }
+                        DownloadEvent::Completed {
+                            download_id,
+                            final_path,
+                            ..
+                        } => {
+                            event_logger.info(
+                                "engine",
+                                format!(
+                                    "Download {download_id} completed -> {}",
+                                    final_path.display()
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
                     let _ = app_handle.emit("vayulyn://event", &evt);
 
                     if let DownloadEvent::Completed { final_path, .. } = evt {
@@ -1055,8 +1399,14 @@ pub fn run() {
             reset_optimal_settings,
             get_sidecar_status,
             install_ytdlp_sidecar,
+            install_ffmpeg_sidecar,
             probe_media_ytdlp,
             download_media_ytdlp,
+            get_recent_logs,
+            clear_logs,
+            log_frontend_event,
+            get_diagnostic_report,
+            open_log_folder,
             extract_zip_archive,
             open_file_in_os,
             reveal_in_explorer,

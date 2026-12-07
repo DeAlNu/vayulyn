@@ -9,6 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vayulyn_core::{DownloadEngine, DownloadRequest};
 
+use crate::diagnostics::DiagnosticsLogger;
+
 pub const COMPANION_PORT: u16 = 47_892;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
@@ -92,15 +94,29 @@ async fn read_full_http_request(socket: &mut TcpStream) -> Option<(String, Strin
 }
 
 /// Spawns the loopback-only companion bridge on `127.0.0.1:47892`.
-pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
+pub fn spawn_companion_bridge(
+    engine: DownloadEngine,
+    app_handle: AppHandle,
+    logger: DiagnosticsLogger,
+) {
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::bind(("127.0.0.1", COMPANION_PORT)).await else {
+            logger.warn(
+                "companion",
+                format!("Failed to bind loopback companion bridge on 127.0.0.1:{COMPANION_PORT}"),
+                None,
+            );
             return;
         };
+        logger.info(
+            "companion",
+            format!("Companion HTTP bridge listening on 127.0.0.1:{COMPANION_PORT}"),
+        );
 
         while let Ok((mut socket, _)) = listener.accept().await {
             let eng = engine.clone();
             let app = app_handle.clone();
+            let log = logger.clone();
             tauri::async_runtime::spawn(async move {
                 let Some((method, path, body_str)) = read_full_http_request(&mut socket).await
                 else {
@@ -127,6 +143,10 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                 if method == "POST" && path == "/api/v1/media" {
                     match serde_json::from_str::<InterceptPayload>(body_str.trim()) {
                         Ok(payload) => {
+                            log.info(
+                                "companion",
+                                format!("Received browser media grab: {}", payload.url),
+                            );
                             bring_window_to_front(&app);
                             let _ = app.emit("vayulyn://media-grab", &payload.url);
                             write_json(
@@ -151,6 +171,13 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                 if method == "POST" && path == "/api/v1/batch" {
                     match serde_json::from_str::<BatchPayload>(body_str.trim()) {
                         Ok(payload) => {
+                            log.info(
+                                "companion",
+                                format!(
+                                    "Received browser batch grab ({} bytes)",
+                                    payload.raw_text.len()
+                                ),
+                            );
                             bring_window_to_front(&app);
                             let _ = app.emit("vayulyn://batch-grab", &payload.raw_text);
                             write_json(
@@ -175,6 +202,13 @@ pub fn spawn_companion_bridge(engine: DownloadEngine, app_handle: AppHandle) {
                 if method == "POST" && (path == "/api/v1/intercept" || path == "/api/v1/enqueue") {
                     match serde_json::from_str::<InterceptPayload>(body_str.trim()) {
                         Ok(payload) => {
+                            log.info(
+                                "companion",
+                                format!(
+                                    "Intercepted browser download (silent={}): {}",
+                                    payload.silent, payload.url
+                                ),
+                            );
                             // Default IDM-style behavior: surface Vayulyn confirmation dialog with
                             // URL, filename, cookies, and auto-probe unless Silent Mode is enabled.
                             if !payload.silent && path == "/api/v1/intercept" {

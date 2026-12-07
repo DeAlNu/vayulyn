@@ -115,6 +115,7 @@ export interface EngineInfo {
   version: string;
   default_download_dir: string;
   database_path: string;
+  log_file_path?: string;
   global_speed_limit_bps?: number | null;
   max_concurrent_downloads: number;
   default_max_connections: number;
@@ -192,4 +193,15 @@ export interface VerifiedLink {
   content_type?: string | null;
   category: FileCategory;
   error?: string | null;
+}
+
+export type LogLevel = "DEBUG" | "INFO" | "WARN" | "ERROR";
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: LogLevel;
+  component: string;
+  message: string;
+  details?: string | null;
 }

@@ -75,6 +75,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [scheduledTime, setScheduledTime] = useState(initScheduledTime);
   const [sidecars, setSidecars] = useState<SidecarStatus | null>(null);
   const [installing, setInstalling] = useState(false);
+  const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [resetting, setResetting] = useState(false);
 
   useEffect(() => {
@@ -88,6 +89,16 @@ export const SettingsModal: React.FC<Props> = ({
       setSidecars(updated);
     } finally {
       setInstalling(false);
+    }
+  };
+
+  const handleInstallFfmpeg = async () => {
+    setInstallingFfmpeg(true);
+    try {
+      const updated = await api.installFfmpegSidecar();
+      setSidecars(updated);
+    } finally {
+      setInstallingFfmpeg(false);
     }
   };
 
@@ -377,9 +388,19 @@ export const SettingsModal: React.FC<Props> = ({
                   <CheckCircle2 className="h-3.5 w-3.5" /> Ready
                 </span>
               ) : (
-                <span className="text-[11px] text-slate-500">
-                  Optional (<code>winget install Gyan.FFmpeg</code>)
-                </span>
+                <button
+                  type="button"
+                  disabled={installingFfmpeg}
+                  onClick={() => void handleInstallFfmpeg()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 px-2.5 py-1 font-medium text-cyan-300 hover:bg-cyan-500/30 disabled:opacity-50"
+                >
+                  {installingFfmpeg ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  {installingFfmpeg ? "Installing FFmpeg..." : "1-Click Install"}
+                </button>
               )}
             </div>
           </div>

@@ -548,9 +548,52 @@ fn parse_mm_ss(raw: &str) -> Option<u64> {
     }
 }
 
+fn resolve_effective_ytdlp_format(
+    format_spec: Option<&str>,
+    audio_only: bool,
+    has_ffmpeg: bool,
+) -> (String, bool) {
+    if audio_only {
+        if has_ffmpeg {
+            return ("bestaudio/best".to_string(), false);
+        }
+        return ("bestaudio[ext=m4a]/bestaudio/best".to_string(), false);
+    }
+
+    let requested = format_spec.map(str::trim).filter(|s| !s.is_empty());
+    if has_ffmpeg {
+        match requested {
+            Some(spec) if spec != "bestvideo+bestaudio/best" => {
+                // Append a safe fallback chain so a single missing/expired format ID never hard-fails.
+                let chain = if spec.contains('/') {
+                    format!("{spec}/bestvideo+bestaudio/best")
+                } else {
+                    format!("{spec}+bestaudio/{spec}/bestvideo+bestaudio/best")
+                };
+                (chain, true)
+            }
+            _ => ("bestvideo+bestaudio/best".to_string(), true),
+        }
+    } else {
+        // Without FFmpeg: prefer a pre-muxed single-file MP4 when available,
+        // but ALWAYS fall back to adaptive streams (`bv*+ba/b`) so modern YouTube videos
+        // that omit combined streams never fail with "Requested format is not available"!
+        match requested {
+            Some(spec) if spec != "bestvideo+bestaudio/best" => (
+                format!("{spec}/best[ext=mp4]/best/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"),
+                false,
+            ),
+            _ => (
+                "best[ext=mp4]/best/bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b".to_string(),
+                false,
+            ),
+        }
+    }
+}
+
 /// Streams a `yt-dlp` download line-by-line (zero console window!), supporting optional
 /// partial time-range clipping (`clip_range`, e.g., `"00:30-02:15"`), process-tree cancellation,
-/// and automatic single-stream fallback when `FFmpeg` is not installed.
+/// and automatic format-fallback retry when a requested format is unavailable.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn download_ytdlp_media_streaming<F>(
     url: String,
@@ -600,124 +643,179 @@ where
             "%(title)s.%(ext)s"
         };
 
-        let mut cmd = Command::new(bin);
-        hide_console_window(&mut cmd);
-        cmd.args([
-            "--newline",
-            "--progress",
-            "--no-playlist",
-            "--no-warnings",
-            "-P",
-        ])
-        .arg(&save_dir)
-        .args([
-            "-o",
-            output_template,
-            "--print",
-            "after_move:VAYULYN_FINAL:%(filepath)s",
-        ]);
+        let (effective_fmt, merge_mp4) =
+            resolve_effective_ytdlp_format(format_spec.as_deref(), audio_only, has_ffmpeg);
 
-        if let Some(ref ffmpeg) = ffmpeg_bin {
-            if let Some(parent) = ffmpeg.parent() {
-                if !parent.as_os_str().is_empty() {
-                    cmd.arg("--ffmpeg-location").arg(parent);
+        // Attempt 0: use resolved format chain.
+        // Attempt 1 (auto-fallback): if yt-dlp reports "Requested format is not available",
+        // retry once without `-f` so yt-dlp's own native extractor picks the best valid stream.
+        for attempt in 0..2 {
+            let mut cmd = Command::new(&bin);
+            hide_console_window(&mut cmd);
+            cmd.args([
+                "--newline",
+                "--progress",
+                "--no-playlist",
+                "--no-warnings",
+                "-P",
+            ])
+            .arg(&save_dir)
+            .args([
+                "-o",
+                output_template,
+                "--print",
+                "after_move:VAYULYN_FINAL:%(filepath)s",
+            ]);
+
+            if let Some(ref ffmpeg) = ffmpeg_bin {
+                if let Some(parent) = ffmpeg.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        cmd.arg("--ffmpeg-location").arg(parent);
+                    }
                 }
             }
-        }
 
-        if let Some(section) = clip_range.filter(|s| !s.trim().is_empty()) {
-            let trimmed = section.trim();
-            let spec = if trimmed.starts_with('*') {
-                trimmed.to_string()
-            } else {
-                format!("*{trimmed}")
-            };
-            cmd.args(["--download-sections", &spec]);
-        }
-
-        if audio_only {
-            if has_ffmpeg {
-                cmd.args(["-f", "bestaudio/best", "-x", "--audio-format", "mp3"]);
-            } else {
-                cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio/best"]);
-            }
-        } else {
-            let requested = format_spec
+            if let Some(section) = clip_range
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match requested {
-                Some(spec) if spec != "bestvideo+bestaudio/best" => {
-                    cmd.args(["-f", spec]);
-                    if has_ffmpeg && spec.contains('+') {
+                .filter(|s| !s.is_empty())
+            {
+                let spec = if section.starts_with('*') {
+                    section.to_string()
+                } else {
+                    format!("*{section}")
+                };
+                cmd.args(["--download-sections", &spec]);
+            }
+
+            if attempt == 0 {
+                if audio_only {
+                    cmd.args(["-f", &effective_fmt]);
+                    if has_ffmpeg {
+                        cmd.args(["-x", "--audio-format", "mp3"]);
+                    }
+                } else {
+                    cmd.args(["-f", &effective_fmt]);
+                    if merge_mp4 {
                         cmd.args(["--merge-output-format", "mp4"]);
                     }
                 }
-                _ => {
-                    if has_ffmpeg {
-                        cmd.args([
-                            "-f",
-                            "bestvideo+bestaudio/best",
-                            "--merge-output-format",
-                            "mp4",
-                        ]);
-                    } else {
-                        // Without FFmpeg, pick the best pre-muxed single-file MP4 (video+audio combined)
-                        // so users never end up with unmerged separate video-only & audio-only files!
-                        cmd.args(["-f", "best[ext=mp4]/best"]);
+            } else if audio_only && has_ffmpeg {
+                cmd.args(["-x", "--audio-format", "mp3"]);
+            } else if has_ffmpeg {
+                cmd.args(["--merge-output-format", "mp4"]);
+            }
+
+            cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+            let mut child = cmd.spawn()?;
+            if let Some(ref handle) = cancel_handle {
+                handle.set_pid(child.id());
+            }
+            let stdout = child.stdout.take().ok_or_else(|| {
+                VayulynError::Io(io::Error::other("failed to capture yt-dlp stdout"))
+            })?;
+
+            let mut final_path: Option<PathBuf> = None;
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(std::result::Result::ok) {
+                if cancel_handle
+                    .as_ref()
+                    .is_some_and(MediaCancelHandle::is_cancelled)
+                {
+                    break;
+                }
+                if let Some(fp) = line.trim().strip_prefix("VAYULYN_FINAL:") {
+                    final_path = Some(PathBuf::from(fp.trim()));
+                } else if let Some(prog) = parse_ytdlp_progress_line(&line) {
+                    if let Some(ref dest) = prog.destination {
+                        final_path = Some(dest.clone());
                     }
+                    on_progress(prog);
                 }
             }
-        }
 
-        cmd.arg(&url).stdout(Stdio::piped()).stderr(Stdio::piped());
-
-        let mut child = cmd.spawn()?;
-        if let Some(ref handle) = cancel_handle {
-            handle.set_pid(child.id());
-        }
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| VayulynError::Io(io::Error::other("failed to capture yt-dlp stdout")))?;
-
-        let mut final_path: Option<PathBuf> = None;
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(std::result::Result::ok) {
+            let output = child.wait_with_output()?;
             if cancel_handle
                 .as_ref()
                 .is_some_and(MediaCancelHandle::is_cancelled)
             {
-                break;
+                return Err(VayulynError::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "media download cancelled",
+                )));
             }
-            if let Some(fp) = line.trim().strip_prefix("VAYULYN_FINAL:") {
-                final_path = Some(PathBuf::from(fp.trim()));
-            } else if let Some(prog) = parse_ytdlp_progress_line(&line) {
-                if let Some(ref dest) = prog.destination {
-                    final_path = Some(dest.clone());
-                }
-                on_progress(prog);
-            }
-        }
 
-        let output = child.wait_with_output()?;
-        if cancel_handle
-            .as_ref()
-            .is_some_and(MediaCancelHandle::is_cancelled)
-        {
-            return Err(VayulynError::Io(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "media download cancelled",
-            )));
-        }
-        if !output.status.success() {
+            if output.status.success() {
+                return Ok(final_path.unwrap_or(save_dir));
+            }
+
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if attempt == 0 && stderr.contains("Requested format is not available") {
+                continue;
+            }
             return Err(VayulynError::Io(io::Error::other(format!(
                 "yt-dlp download failed: {stderr}"
             ))));
         }
 
-        Ok(final_path.unwrap_or(save_dir))
+        Err(VayulynError::Io(io::Error::other(
+            "yt-dlp download failed after format fallback",
+        )))
+    })
+    .await
+    .map_err(|e| VayulynError::Io(io::Error::other(e)))?
+}
+
+/// Extracts `ffmpeg` and `ffprobe` executables from an official `FFmpeg-Builds` ZIP archive
+/// straight into `bin_dir` (e.g., `%LOCALAPPDATA%\Vayulyn\bin`), then deletes the temporary ZIP.
+pub async fn extract_ffmpeg_binaries_from_zip(
+    zip_path: PathBuf,
+    bin_dir: PathBuf,
+) -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&bin_dir)?;
+        let file = File::open(&zip_path)?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| VayulynError::Io(io::Error::other(format!("invalid ffmpeg zip: {e}"))))?;
+
+        #[cfg(windows)]
+        let targets: &[&str] = &["ffmpeg.exe", "ffprobe.exe"];
+        #[cfg(not(windows))]
+        let targets: &[&str] = &["ffmpeg", "ffprobe"];
+
+        let mut ffmpeg_installed: Option<PathBuf> = None;
+
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| VayulynError::Io(io::Error::other(format!("zip entry error: {e}"))))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(fname) = enclosed.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if targets.iter().any(|t| t.eq_ignore_ascii_case(fname)) {
+                let dest = bin_dir.join(fname);
+                let mut out = File::create(&dest)?;
+                io::copy(&mut entry, &mut out)?;
+                if fname.to_ascii_lowercase().starts_with("ffmpeg") {
+                    ffmpeg_installed = Some(dest);
+                }
+            }
+        }
+
+        let _ = std::fs::remove_file(&zip_path);
+        ffmpeg_installed.ok_or_else(|| {
+            VayulynError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "ffmpeg binary not found inside downloaded archive",
+            ))
+        })
     })
     .await
     .map_err(|e| VayulynError::Io(io::Error::other(e)))?
