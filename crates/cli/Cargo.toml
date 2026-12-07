@@ -1,6 +1,6 @@
 [package]
 name = "vayulyn-cli"
-description = "Command-line interface and engine testbench for Vayulyn"
+description = "Production command-line interface for the Vayulyn download engine"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -17,4 +17,6 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+clap.workspace = true
+tokio.workspace = true
 vayulyn-core = { path = "../core" }

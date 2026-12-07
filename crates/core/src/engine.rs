@@ -1,0 +1,1026 @@
+//! Production async download engine with Dynamic Bisection, Zero-Assembly I/O,
+//! SQLite WAL crash-safe checkpoints, Adaptive AIMD concurrency, and auto-retry.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Utc;
+use futures_util::StreamExt;
+use reqwest::header::{HeaderValue, RANGE, RETRY_AFTER};
+use reqwest::{Client, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch, Mutex, Semaphore};
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+use crate::checksum::verify_file_checksum;
+use crate::config::{DownloadRequest, EngineConfig};
+use crate::error::{Result, VayulynError};
+use crate::io::{finalize_part_file, part_file_path, PartFileWriter};
+use crate::probe::{build_header_map, probe_url, ProbeMetadata};
+use crate::sanitizer::sanitize_filename;
+use crate::segment::{Segment, SegmentPlanner};
+use crate::store::{DownloadRecord, DownloadStatus, StateStore};
+use crate::throttle::{AimdController, SpeedLimiter};
+
+/// Real-time progress snapshot emitted for UI/CLI consumers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProgress {
+    pub download_id: String,
+    pub downloaded_bytes: u64,
+    pub total_size: Option<u64>,
+    pub speed_bps: u64,
+    pub eta_secs: Option<u64>,
+    pub active_connections: usize,
+    pub segments: Vec<Segment>,
+}
+
+/// Events broadcast by [`DownloadEngine`] to subscribers (Desktop UI, CLI, Daemon).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DownloadEvent {
+    Added {
+        record: Box<DownloadRecord>,
+    },
+    StateChanged {
+        download_id: String,
+        status: DownloadStatus,
+        error_message: Option<String>,
+    },
+    Progress(DownloadProgress),
+    Completed {
+        download_id: String,
+        final_path: PathBuf,
+        verified_checksum: Option<String>,
+    },
+    Removed {
+        download_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+/// Core orchestrator managing download lifecycles, concurrency, persistence, and events.
+#[derive(Clone)]
+pub struct DownloadEngine {
+    config: Arc<EngineConfig>,
+    client: Client,
+    store: StateStore,
+    global_limiter: Arc<SpeedLimiter>,
+    queue_semaphore: Arc<Semaphore>,
+    controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
+    events_tx: broadcast::Sender<DownloadEvent>,
+}
+
+impl DownloadEngine {
+    /// Initializes the download engine, opens the SQLite WAL store, and recovers any
+    /// downloads interrupted by a previous crash.
+    pub fn new(config: EngineConfig) -> Result<Self> {
+        let mut builder = Client::builder()
+            .user_agent(&config.user_agent)
+            .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+            .read_timeout(Duration::from_secs(config.read_timeout_secs))
+            .pool_max_idle_per_host(32)
+            .redirect(reqwest::redirect::Policy::limited(10));
+        if !config.use_system_proxy {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build()?;
+
+        let store = StateStore::open(&config.database_path)?;
+        let _ = store.recover_interrupted()?;
+
+        let global_limiter = Arc::new(SpeedLimiter::new(config.global_speed_limit_bps));
+        let queue_semaphore = Arc::new(Semaphore::new(config.max_concurrent_downloads.max(1)));
+        let (events_tx, _) = broadcast::channel(512);
+
+        Ok(Self {
+            config: Arc::new(config),
+            client,
+            store,
+            global_limiter,
+            queue_semaphore,
+            controls: Arc::new(Mutex::new(HashMap::new())),
+            events_tx,
+        })
+    }
+
+    /// Subscribes to live [`DownloadEvent`] updates.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<DownloadEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns engine configuration.
+    #[must_use]
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// Updates the global speed limit at runtime (`None` = unlimited).
+    pub fn set_global_speed_limit(&self, limit_bps: Option<u64>) {
+        self.global_limiter.set_limit(limit_bps);
+    }
+
+    /// Probes a URL without adding it to the download queue.
+    pub async fn probe(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<ProbeMetadata> {
+        probe_url(&self.client, url, headers).await
+    }
+
+    /// Lists all persisted downloads ordered newest-first.
+    pub fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
+        self.store.list_downloads()
+    }
+
+    /// Loads a single download record by ID.
+    pub fn get_download(&self, download_id: &str) -> Result<Option<DownloadRecord>> {
+        self.store.get_download(download_id)
+    }
+
+    /// Loads persisted segments for a download (for UI visualization).
+    pub fn get_segments(&self, download_id: &str) -> Result<Vec<Segment>> {
+        self.store.load_segments(download_id)
+    }
+
+    /// Probes the URL, persists a new download record, and returns it (status `Queued`).
+    pub async fn add_download(&self, req: DownloadRequest) -> Result<DownloadRecord> {
+        let meta = probe_url(&self.client, &req.url, &req.headers).await?;
+        let id = Uuid::new_v4().to_string();
+        let save_dir = req
+            .save_dir
+            .unwrap_or_else(|| self.config.default_download_dir.clone());
+        let filename = req
+            .filename
+            .as_deref()
+            .map(sanitize_filename)
+            .unwrap_or(meta.filename);
+        let part_path = part_file_path(&save_dir, &filename, &id);
+        let final_path = save_dir.join(&filename);
+        let now = Utc::now();
+
+        let rec = DownloadRecord {
+            id: id.clone(),
+            url: req.url,
+            final_url: meta.final_url,
+            referrer_page_url: req.referrer_page_url,
+            save_dir,
+            filename,
+            part_path,
+            final_path,
+            total_size: meta.content_length,
+            downloaded_bytes: 0,
+            supports_range: meta.supports_range,
+            etag: meta.etag,
+            last_modified: meta.last_modified,
+            content_type: meta.content_type,
+            status: DownloadStatus::Queued,
+            error_message: None,
+            headers: req.headers,
+            max_connections: req
+                .max_connections
+                .unwrap_or(self.config.default_max_connections)
+                .max(1),
+            speed_limit_bps: req.speed_limit_bps,
+            expected_checksum: req.expected_checksum,
+            verified_checksum: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.store.upsert_download(&rec)?;
+        let _ = self.events_tx.send(DownloadEvent::Added {
+            record: Box::new(rec.clone()),
+        });
+        Ok(rec)
+    }
+
+    /// Convenience helper: adds a download and immediately runs it to completion.
+    pub async fn download_now(&self, req: DownloadRequest) -> Result<DownloadRecord> {
+        let rec = self.add_download(req).await?;
+        self.start_and_wait(&rec.id).await
+    }
+
+    /// Starts or resumes a download asynchronously in the background (non-blocking).
+    pub fn start_background(&self, download_id: &str) -> Result<()> {
+        if self.store.get_download(download_id)?.is_none() {
+            return Err(VayulynError::NotFound(download_id.to_string()));
+        }
+        let engine = self.clone();
+        let id = download_id.to_string();
+        tokio::spawn(async move {
+            let _ = engine.start_and_wait(&id).await;
+        });
+        Ok(())
+    }
+
+    /// Starts or resumes a download and awaits its terminal outcome (`Completed`, `Paused`, or error).
+    pub async fn start_and_wait(&self, download_id: &str) -> Result<DownloadRecord> {
+        let mut rec = self
+            .store
+            .get_download(download_id)?
+            .ok_or_else(|| VayulynError::NotFound(download_id.to_string()))?;
+
+        if rec.status == DownloadStatus::Completed && rec.final_path.exists() {
+            return Ok(rec);
+        }
+
+        let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+        {
+            let mut map = self.controls.lock().await;
+            if map.contains_key(download_id) {
+                return Ok(rec);
+            }
+            map.insert(download_id.to_string(), ctrl_tx);
+        }
+
+        let _permit = self
+            .queue_semaphore
+            .acquire()
+            .await
+            .map_err(|_| VayulynError::Cancelled)?;
+
+        let outcome = self.execute_download(&mut rec, ctrl_rx).await;
+
+        {
+            let mut map = self.controls.lock().await;
+            map.remove(download_id);
+        }
+
+        match outcome {
+            Ok(()) => Ok(rec),
+            Err(VayulynError::Paused) => {
+                rec.status = DownloadStatus::Paused;
+                rec.error_message = None;
+                rec.updated_at = Utc::now();
+                let _ = self.store.upsert_download(&rec);
+                self.emit_state(&rec);
+                Err(VayulynError::Paused)
+            }
+            Err(VayulynError::Cancelled) => {
+                rec.status = DownloadStatus::Paused;
+                rec.error_message = Some("Cancelled".to_string());
+                rec.updated_at = Utc::now();
+                let _ = self.store.upsert_download(&rec);
+                self.emit_state(&rec);
+                Err(VayulynError::Cancelled)
+            }
+            Err(err @ VayulynError::LinkExpired { .. }) => {
+                rec.status = DownloadStatus::LinkExpired;
+                rec.error_message = Some(err.to_string());
+                rec.updated_at = Utc::now();
+                let _ = self.store.upsert_download(&rec);
+                self.emit_state(&rec);
+                Err(err)
+            }
+            Err(err) => {
+                rec.status = DownloadStatus::Failed;
+                rec.error_message = Some(err.to_string());
+                rec.updated_at = Utc::now();
+                let _ = self.store.upsert_download(&rec);
+                self.emit_state(&rec);
+                Err(err)
+            }
+        }
+    }
+
+    /// Signals an active download to pause cleanly after checkpointing progress to SQLite WAL.
+    pub async fn pause(&self, download_id: &str) -> Result<()> {
+        let map = self.controls.lock().await;
+        if let Some(tx) = map.get(download_id) {
+            let _ = tx.send(ControlSignal::Pause);
+        }
+        Ok(())
+    }
+
+    /// Signals an active download to cancel.
+    pub async fn cancel(&self, download_id: &str) -> Result<()> {
+        let map = self.controls.lock().await;
+        if let Some(tx) = map.get(download_id) {
+            let _ = tx.send(ControlSignal::Cancel);
+        }
+        Ok(())
+    }
+
+    /// Swaps in a fresh signed URL & optional headers (One-Click Smart Link Refresh).
+    pub async fn refresh_link(
+        &self,
+        download_id: &str,
+        new_url: &str,
+        new_headers: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        self.pause(download_id).await?;
+        self.store.refresh_link(download_id, new_url, new_headers)
+    }
+
+    /// Deletes a download record from SQLite and optionally removes disk files.
+    pub async fn delete_download(&self, download_id: &str, delete_files: bool) -> Result<()> {
+        self.cancel(download_id).await?;
+        if let Some(rec) = self.store.get_download(download_id)? {
+            if delete_files {
+                let _ = std::fs::remove_file(&rec.part_path);
+                if rec.status == DownloadStatus::Completed {
+                    let _ = std::fs::remove_file(&rec.final_path);
+                }
+            }
+        }
+        self.store.delete_download(download_id)?;
+        let _ = self.events_tx.send(DownloadEvent::Removed {
+            download_id: download_id.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn execute_download(
+        &self,
+        rec: &mut DownloadRecord,
+        ctrl_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<()> {
+        // Re-validate metadata before resuming partially downloaded files.
+        let saved_segments = self.store.load_segments(&rec.id)?;
+        let is_resuming = !saved_segments.is_empty() && rec.part_path.exists();
+
+        if is_resuming {
+            rec.status = DownloadStatus::Probing;
+            rec.error_message = None;
+            rec.updated_at = Utc::now();
+            self.store.upsert_download(rec)?;
+            self.emit_state(rec);
+
+            let fresh = probe_url(&self.client, &rec.url, &rec.headers).await?;
+            validate_resume_consistency(rec, &fresh)?;
+            rec.final_url = fresh.final_url;
+        }
+
+        rec.status = DownloadStatus::Downloading;
+        rec.error_message = None;
+        rec.updated_at = Utc::now();
+        self.store.upsert_download(rec)?;
+        self.emit_state(rec);
+
+        let per_dl_limiter = Arc::new(SpeedLimiter::new(rec.speed_limit_bps));
+
+        // Choose Segmented Dynamic Bisection vs Graceful Single-Stream Fallback.
+        if rec.supports_range {
+            if let Some(total_size) = rec.total_size.filter(|&s| s > 0) {
+                self.run_segmented_download(
+                    rec,
+                    total_size,
+                    saved_segments,
+                    per_dl_limiter,
+                    ctrl_rx,
+                )
+                .await?;
+            } else {
+                self.run_single_stream_download(rec, per_dl_limiter, ctrl_rx)
+                    .await?;
+            }
+        } else {
+            self.run_single_stream_download(rec, per_dl_limiter, ctrl_rx)
+                .await?;
+        }
+
+        // Verify optional checksum before atomic finalization.
+        if let Some(expected) = rec.expected_checksum.clone() {
+            rec.status = DownloadStatus::Verifying;
+            rec.updated_at = Utc::now();
+            self.store.upsert_download(rec)?;
+            self.emit_state(rec);
+
+            let verified = verify_file_checksum(&rec.part_path, &expected).await?;
+            rec.verified_checksum = Some(verified);
+        }
+
+        // Atomically rename `.vayulyn.part` -> final destination path.
+        let saved_path = finalize_part_file(rec.part_path.clone(), rec.final_path.clone()).await?;
+        rec.final_path.clone_from(&saved_path);
+        rec.status = DownloadStatus::Completed;
+        rec.error_message = None;
+        rec.updated_at = Utc::now();
+        self.store.upsert_download(rec)?;
+
+        let _ = self.events_tx.send(DownloadEvent::Completed {
+            download_id: rec.id.clone(),
+            final_path: saved_path,
+            verified_checksum: rec.verified_checksum.clone(),
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_segmented_download(
+        &self,
+        rec: &mut DownloadRecord,
+        total_size: u64,
+        saved_segments: Vec<Segment>,
+        per_dl_limiter: Arc<SpeedLimiter>,
+        ctrl_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<()> {
+        let preallocate = !rec.part_path.exists();
+        let writer = PartFileWriter::open(&rec.part_path, Some(total_size), preallocate)?;
+
+        let planner = if !saved_segments.is_empty() && !preallocate {
+            SegmentPlanner::from_saved(total_size, self.config.min_split_bytes, saved_segments)
+        } else {
+            SegmentPlanner::new(total_size, self.config.min_split_bytes)
+        }
+        .ok_or_else(|| VayulynError::Io(std::io::Error::other("empty segment planner")))?;
+
+        let planner = Arc::new(Mutex::new(planner));
+        let max_conns = rec.max_connections.max(1);
+        let initial_conns = max_conns.min(4);
+        let aimd = Arc::new(AimdController::new(initial_conns, max_conns));
+        let bytes_since_tick = Arc::new(AtomicU64::new(0));
+        let base_headers = Arc::new(build_header_map(&rec.headers));
+        let url = Arc::new(rec.final_url.clone());
+
+        let mut workers: JoinSet<std::result::Result<u32, (u32, VayulynError)>> = JoinSet::new();
+        let mut last_tick = Instant::now();
+        let mut last_checkpoint = Instant::now();
+        let mut fatal_error: Option<VayulynError> = None;
+
+        loop {
+            let signal = *ctrl_rx.borrow();
+            if signal != ControlSignal::Run {
+                workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                let mut guard = planner.lock().await;
+                let active_ids: Vec<u32> = guard
+                    .segments()
+                    .iter()
+                    .filter(|s| s.status == crate::segment::SegmentStatus::Active)
+                    .map(|s| s.id)
+                    .collect();
+                for id in active_ids {
+                    guard.release_segment(id);
+                }
+                let downloaded = guard.total_downloaded();
+                self.store
+                    .save_segments(&rec.id, guard.segments(), downloaded)?;
+                rec.downloaded_bytes = downloaded;
+                writer.sync_all().await?;
+                return Err(if signal == ControlSignal::Pause {
+                    VayulynError::Paused
+                } else {
+                    VayulynError::Cancelled
+                });
+            }
+
+            // Spawn workers up to AIMD concurrency limit using Dynamic In-Half Bisection.
+            let target_workers = aimd.allowed_connections();
+            while workers.len() < target_workers {
+                let maybe_seg = {
+                    let mut guard = planner.lock().await;
+                    if guard.is_complete() {
+                        None
+                    } else {
+                        guard.claim_or_split()
+                    }
+                };
+
+                let Some(seg) = maybe_seg else {
+                    break;
+                };
+
+                let ctx = SegmentWorkerCtx {
+                    client: self.client.clone(),
+                    url: Arc::clone(&url),
+                    headers: Arc::clone(&base_headers),
+                    planner: Arc::clone(&planner),
+                    writer: writer.clone(),
+                    global_limiter: Arc::clone(&self.global_limiter),
+                    per_dl_limiter: Arc::clone(&per_dl_limiter),
+                    aimd: Arc::clone(&aimd),
+                    bytes_counter: Arc::clone(&bytes_since_tick),
+                    ctrl_rx: ctrl_rx.clone(),
+                    max_retries: self.config.max_retries_per_segment,
+                };
+
+                workers.spawn(async move {
+                    match run_segment_worker(ctx, seg.id).await {
+                        Ok(()) => Ok(seg.id),
+                        Err(err) => Err((seg.id, err)),
+                    }
+                });
+            }
+
+            // Check completion when no workers remain.
+            if workers.is_empty() {
+                let guard = planner.lock().await;
+                if guard.is_complete() {
+                    let downloaded = guard.total_downloaded();
+                    self.store
+                        .save_segments(&rec.id, guard.segments(), downloaded)?;
+                    rec.downloaded_bytes = downloaded;
+                    break;
+                }
+                if let Some(err) = fatal_error.take() {
+                    let downloaded = guard.total_downloaded();
+                    self.store
+                        .save_segments(&rec.id, guard.segments(), downloaded)?;
+                    rec.downloaded_bytes = downloaded;
+                    return Err(err);
+                }
+            }
+
+            // Wait for either the next worker completion or a periodic progress/checkpoint tick.
+            tokio::select! {
+                Some(joined) = workers.join_next() => {
+                    match joined {
+                        Ok(Ok(_seg_id)) => {
+                            aimd.on_success();
+                        }
+                        Ok(Err((seg_id, err))) => {
+                            {
+                                let mut guard = planner.lock().await;
+                                guard.release_segment(seg_id);
+                            }
+                            if matches!(err, VayulynError::Paused | VayulynError::Cancelled) {
+                                // Handled cleanly at top of loop.
+                            } else {
+                                fatal_error = Some(err);
+                                workers.abort_all();
+                                while workers.join_next().await.is_some() {}
+                                let guard = planner.lock().await;
+                                let downloaded = guard.total_downloaded();
+                                self.store.save_segments(&rec.id, guard.segments(), downloaded)?;
+                                rec.downloaded_bytes = downloaded;
+                                return Err(fatal_error.take().unwrap_or(VayulynError::Cancelled));
+                            }
+                        }
+                        Err(join_err) => {
+                            if !join_err.is_cancelled() {
+                                return Err(VayulynError::Io(std::io::Error::other(join_err)));
+                            }
+                        }
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+
+            // Emit live progress & periodic SQLite WAL checkpoints.
+            if last_tick.elapsed() >= Duration::from_millis(250) {
+                let elapsed_ms = last_tick.elapsed().as_millis().max(1);
+                let delta_bytes = bytes_since_tick.swap(0, Ordering::Relaxed);
+                #[allow(clippy::cast_possible_truncation)]
+                let speed_bps = ((u128::from(delta_bytes) * 1000) / elapsed_ms) as u64;
+                last_tick = Instant::now();
+
+                let (downloaded, segments_snapshot, active_conns) = {
+                    let guard = planner.lock().await;
+                    (
+                        guard.total_downloaded(),
+                        guard.segments().to_vec(),
+                        guard.active_count(),
+                    )
+                };
+
+                let eta_secs = total_size.saturating_sub(downloaded).checked_div(speed_bps);
+
+                let _ = self
+                    .events_tx
+                    .send(DownloadEvent::Progress(DownloadProgress {
+                        download_id: rec.id.clone(),
+                        downloaded_bytes: downloaded,
+                        total_size: Some(total_size),
+                        speed_bps,
+                        eta_secs,
+                        active_connections: active_conns,
+                        segments: segments_snapshot.clone(),
+                    }));
+
+                if last_checkpoint.elapsed() >= Duration::from_secs(1) {
+                    let _ = self
+                        .store
+                        .save_segments(&rec.id, &segments_snapshot, downloaded);
+                    rec.downloaded_bytes = downloaded;
+                    last_checkpoint = Instant::now();
+                }
+            }
+        }
+
+        writer.sync_all().await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn run_single_stream_download(
+        &self,
+        rec: &mut DownloadRecord,
+        per_dl_limiter: Arc<SpeedLimiter>,
+        ctrl_rx: watch::Receiver<ControlSignal>,
+    ) -> Result<()> {
+        let headers = build_header_map(&rec.headers);
+        let max_attempts = self.config.max_retries_per_segment.max(1);
+
+        for attempt in 0..=max_attempts {
+            if *ctrl_rx.borrow() == ControlSignal::Pause {
+                return Err(VayulynError::Paused);
+            }
+            if *ctrl_rx.borrow() == ControlSignal::Cancel {
+                return Err(VayulynError::Cancelled);
+            }
+
+            let writer = PartFileWriter::open(&rec.part_path, None, false)?;
+            writer.set_len(0).await?;
+
+            let resp_res = self
+                .client
+                .get(&rec.final_url)
+                .headers(headers.clone())
+                .send()
+                .await;
+
+            let resp = match resp_res {
+                Ok(r) => r,
+                Err(err) => {
+                    if attempt == max_attempts {
+                        return Err(VayulynError::RetriesExhausted {
+                            attempts: attempt + 1,
+                            last_error: err.to_string(),
+                        });
+                    }
+                    tokio::time::sleep(backoff_duration(attempt, None)).await;
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED
+                || status == StatusCode::FORBIDDEN
+                || status == StatusCode::GONE
+            {
+                return Err(VayulynError::LinkExpired {
+                    status: status.as_u16(),
+                    url: rec.final_url.clone(),
+                });
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                if attempt == max_attempts {
+                    return Err(VayulynError::HttpStatus {
+                        status: status.as_u16(),
+                        url: rec.final_url.clone(),
+                    });
+                }
+                let retry_after = parse_retry_after(&resp);
+                tokio::time::sleep(backoff_duration(attempt, retry_after)).await;
+                continue;
+            }
+
+            if !status.is_success() {
+                return Err(VayulynError::HttpStatus {
+                    status: status.as_u16(),
+                    url: rec.final_url.clone(),
+                });
+            }
+
+            let mut stream = resp.bytes_stream();
+            let mut offset = 0u64;
+            let mut last_tick = Instant::now();
+            let mut window_bytes = 0u64;
+            let mut stream_err: Option<String> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                if *ctrl_rx.borrow() == ControlSignal::Pause {
+                    return Err(VayulynError::Paused);
+                }
+                if *ctrl_rx.borrow() == ControlSignal::Cancel {
+                    return Err(VayulynError::Cancelled);
+                }
+
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(err) => {
+                        stream_err = Some(err.to_string());
+                        break;
+                    }
+                };
+
+                self.global_limiter.acquire(chunk.len()).await;
+                per_dl_limiter.acquire(chunk.len()).await;
+
+                let len = chunk.len() as u64;
+                writer.write_all_at(offset, chunk.to_vec()).await?;
+                offset += len;
+                window_bytes += len;
+
+                if last_tick.elapsed() >= Duration::from_millis(250) {
+                    let elapsed_ms = last_tick.elapsed().as_millis().max(1);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let speed_bps = ((u128::from(window_bytes) * 1000) / elapsed_ms) as u64;
+                    window_bytes = 0;
+                    last_tick = Instant::now();
+
+                    let _ = self
+                        .events_tx
+                        .send(DownloadEvent::Progress(DownloadProgress {
+                            download_id: rec.id.clone(),
+                            downloaded_bytes: offset,
+                            total_size: rec.total_size,
+                            speed_bps,
+                            eta_secs: rec
+                                .total_size
+                                .and_then(|t| t.saturating_sub(offset).checked_div(speed_bps)),
+                            active_connections: 1,
+                            segments: Vec::new(),
+                        }));
+                }
+            }
+
+            if let Some(err_msg) = stream_err {
+                if attempt == max_attempts {
+                    return Err(VayulynError::RetriesExhausted {
+                        attempts: attempt + 1,
+                        last_error: err_msg,
+                    });
+                }
+                tokio::time::sleep(backoff_duration(attempt, None)).await;
+                continue;
+            }
+
+            writer.sync_all().await?;
+            rec.downloaded_bytes = offset;
+            if rec.total_size.is_none() {
+                rec.total_size = Some(offset);
+            }
+            return Ok(());
+        }
+
+        Err(VayulynError::RetriesExhausted {
+            attempts: max_attempts,
+            last_error: "single stream download failed".to_string(),
+        })
+    }
+
+    fn emit_state(&self, rec: &DownloadRecord) {
+        let _ = self.events_tx.send(DownloadEvent::StateChanged {
+            download_id: rec.id.clone(),
+            status: rec.status,
+            error_message: rec.error_message.clone(),
+        });
+    }
+}
+
+struct SegmentWorkerCtx {
+    client: Client,
+    url: Arc<String>,
+    headers: Arc<reqwest::header::HeaderMap>,
+    planner: Arc<Mutex<SegmentPlanner>>,
+    writer: PartFileWriter,
+    global_limiter: Arc<SpeedLimiter>,
+    per_dl_limiter: Arc<SpeedLimiter>,
+    aimd: Arc<AimdController>,
+    bytes_counter: Arc<AtomicU64>,
+    ctrl_rx: watch::Receiver<ControlSignal>,
+    max_retries: u32,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()> {
+    let mut attempt = 0u32;
+
+    loop {
+        if *ctx.ctrl_rx.borrow() == ControlSignal::Pause {
+            return Err(VayulynError::Paused);
+        }
+        if *ctx.ctrl_rx.borrow() == ControlSignal::Cancel {
+            return Err(VayulynError::Cancelled);
+        }
+
+        let range_bounds = {
+            let guard = ctx.planner.lock().await;
+            let Some(seg) = guard.get(segment_id) else {
+                return Ok(());
+            };
+            if seg.remaining_bytes() == 0 {
+                return Ok(());
+            }
+            (seg.current_offset(), seg.end)
+        };
+
+        let mut req_headers = (*ctx.headers).clone();
+        let range_val = format!("bytes={}-{}", range_bounds.0, range_bounds.1);
+        if let Ok(hv) = HeaderValue::from_str(&range_val) {
+            req_headers.insert(RANGE, hv);
+        }
+
+        let resp_res = ctx
+            .client
+            .get(ctx.url.as_str())
+            .headers(req_headers)
+            .send()
+            .await;
+
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                attempt += 1;
+                if attempt > ctx.max_retries {
+                    return Err(VayulynError::RetriesExhausted {
+                        attempts: attempt,
+                        last_error: err.to_string(),
+                    });
+                }
+                tokio::time::sleep(backoff_duration(attempt, None)).await;
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if status == StatusCode::UNAUTHORIZED
+            || status == StatusCode::FORBIDDEN
+            || status == StatusCode::GONE
+        {
+            return Err(VayulynError::LinkExpired {
+                status: status.as_u16(),
+                url: (*ctx.url).clone(),
+            });
+        }
+
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+            ctx.aimd.on_rate_limit();
+            attempt += 1;
+            if attempt > ctx.max_retries {
+                return Err(VayulynError::HttpStatus {
+                    status: status.as_u16(),
+                    url: (*ctx.url).clone(),
+                });
+            }
+            let retry_after = parse_retry_after(&resp);
+            tokio::time::sleep(backoff_duration(attempt, retry_after)).await;
+            continue;
+        }
+
+        if status.is_server_error() {
+            attempt += 1;
+            if attempt > ctx.max_retries {
+                return Err(VayulynError::HttpStatus {
+                    status: status.as_u16(),
+                    url: (*ctx.url).clone(),
+                });
+            }
+            tokio::time::sleep(backoff_duration(attempt, None)).await;
+            continue;
+        }
+
+        if status != StatusCode::PARTIAL_CONTENT
+            && !(status == StatusCode::OK && range_bounds.0 == 0)
+        {
+            return Err(VayulynError::HttpStatus {
+                status: status.as_u16(),
+                url: (*ctx.url).clone(),
+            });
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut transient_err: Option<String> = None;
+
+        while let Some(chunk_res) = stream.next().await {
+            if *ctx.ctrl_rx.borrow() == ControlSignal::Pause {
+                return Err(VayulynError::Paused);
+            }
+            if *ctx.ctrl_rx.borrow() == ControlSignal::Cancel {
+                return Err(VayulynError::Cancelled);
+            }
+
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    transient_err = Some(err.to_string());
+                    break;
+                }
+            };
+
+            if chunk.is_empty() {
+                continue;
+            }
+
+            // Reserve exact byte range before releasing lock so dynamic bisection can never overlap.
+            let reservation = {
+                let mut guard = ctx.planner.lock().await;
+                guard.reserve_write(segment_id, chunk.len() as u64)
+            };
+
+            let Some((write_offset, take_u64)) = reservation else {
+                // Another worker dynamically stole the remainder of this segment; we are done!
+                return Ok(());
+            };
+
+            #[allow(clippy::cast_possible_truncation)]
+            let take = take_u64 as usize;
+
+            ctx.global_limiter.acquire(take).await;
+            ctx.per_dl_limiter.acquire(take).await;
+
+            match ctx
+                .writer
+                .write_all_at(write_offset, chunk[..take].to_vec())
+                .await
+            {
+                Ok(()) => {
+                    let mut guard = ctx.planner.lock().await;
+                    guard.commit_write(segment_id, take_u64);
+                    ctx.bytes_counter.fetch_add(take_u64, Ordering::Relaxed);
+                    // Reset retry counter whenever forward progress succeeds.
+                    attempt = 0;
+
+                    if guard
+                        .get(segment_id)
+                        .is_none_or(|s| s.remaining_bytes() == 0)
+                    {
+                        return Ok(());
+                    }
+                }
+                Err(io_err) => {
+                    let mut guard = ctx.planner.lock().await;
+                    guard.rollback_write(segment_id, take_u64);
+                    return Err(io_err);
+                }
+            }
+        }
+
+        // Check if segment is complete; if stream ended early (mid-stream drop), retry!
+        let remaining = {
+            let guard = ctx.planner.lock().await;
+            guard.get(segment_id).map_or(0, Segment::remaining_bytes)
+        };
+
+        if remaining == 0 {
+            return Ok(());
+        }
+
+        attempt += 1;
+        if attempt > ctx.max_retries {
+            return Err(VayulynError::RetriesExhausted {
+                attempts: attempt,
+                last_error: transient_err
+                    .unwrap_or_else(|| format!("premature EOF with {remaining} bytes remaining")),
+            });
+        }
+
+        tokio::time::sleep(backoff_duration(attempt, None)).await;
+    }
+}
+
+fn validate_resume_consistency(saved: &DownloadRecord, fresh: &ProbeMetadata) -> Result<()> {
+    if let (Some(old_etag), Some(new_etag)) = (saved.etag.as_deref(), fresh.etag.as_deref()) {
+        if old_etag != new_etag {
+            return Err(VayulynError::RemoteFileChanged {
+                expected: old_etag.to_string(),
+                actual: new_etag.to_string(),
+            });
+        }
+    } else if let (Some(old_lm), Some(new_lm)) = (
+        saved.last_modified.as_deref(),
+        fresh.last_modified.as_deref(),
+    ) {
+        if old_lm != new_lm {
+            return Err(VayulynError::RemoteFileChanged {
+                expected: old_lm.to_string(),
+                actual: new_lm.to_string(),
+            });
+        }
+    }
+
+    if let (Some(old_size), Some(new_size)) = (saved.total_size, fresh.content_length) {
+        if old_size != new_size {
+            return Err(VayulynError::RemoteFileChanged {
+                expected: format!("{old_size} bytes"),
+                actual: format!("{new_size} bytes"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
+    resp.headers()
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.min(10)))
+}
+
+fn backoff_duration(attempt: u32, server_hint: Option<Duration>) -> Duration {
+    if let Some(hint) = server_hint {
+        return hint;
+    }
+    let exp = 2u64.saturating_pow(attempt.min(6));
+    let base_ms = (150u64.saturating_mul(exp)).min(8_000);
+    // Deterministic lightweight jitter based on subsecond nanos.
+    let jitter_ms = u64::from(Utc::now().timestamp_subsec_millis() % 120);
+    Duration::from_millis(base_ms + jitter_ms)
+}

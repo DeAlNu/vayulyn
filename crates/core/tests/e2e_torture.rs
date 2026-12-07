@@ -1,0 +1,582 @@
+//! End-to-End Torture Test Suite for `vayulyn-core`.
+//!
+//! Spins up deterministic in-process mock HTTP/1.1 servers to validate absolute
+//! reliability under real-world failure modes:
+//! 1. Multi-segment Dynamic Bisection + bit-for-bit SHA-256 verification.
+//! 2. Graceful single-stream fallback (no `Accept-Ranges`, no `Content-Length`).
+//! 3. HTTP `302` redirect + malicious `Content-Disposition` traversal neutralization.
+//! 4. Brutal mid-stream TCP connection drops -> automatic recovery & exact SHA-256.
+//! 5. HTTP `429 Too Many Requests` -> AIMD backoff & clean completion.
+//! 6. Pause / simulated process crash -> SQLite WAL resume on fresh `DownloadEngine`.
+//! 7. Server `ETag` change during pause -> resume consistency guard rejects corruption.
+//! 8. HTTP `403` expired link -> One-Click Smart Link Refresh resumes to exact SHA-256.
+//! 9. Checksum mismatch -> fails cleanly without finalizing corrupted output file.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use vayulyn_core::{
+    compute_file_checksum, ChecksumAlgorithm, DownloadEngine, DownloadRequest, DownloadStatus,
+    EngineConfig, ExpectedChecksum, VayulynError,
+};
+
+#[derive(Clone)]
+struct MockBehavior {
+    payload: Arc<Vec<u8>>,
+    supports_range: bool,
+    advertise_length: bool,
+    etag: Arc<Mutex<Option<String>>>,
+    content_disposition: Option<String>,
+    /// Number of initial GET requests that return `429 Too Many Requests`.
+    fail_429_count: Arc<AtomicUsize>,
+    /// Number of initial GET requests that drop the TCP socket mid-stream.
+    drop_midstream_count: Arc<AtomicUsize>,
+    /// When true, `/expired` returns `403 Forbidden`.
+    expire_old_path: Arc<AtomicBool>,
+    /// Optional per-chunk delay in milliseconds (to make pause/resume deterministic).
+    chunk_delay_ms: u64,
+}
+
+impl MockBehavior {
+    fn standard(size: usize) -> Self {
+        let payload = deterministic_payload(size);
+        Self {
+            payload: Arc::new(payload),
+            supports_range: true,
+            advertise_length: true,
+            etag: Arc::new(Mutex::new(Some("\"vayulyn-etag-v1\"".to_string()))),
+            content_disposition: None,
+            fail_429_count: Arc::new(AtomicUsize::new(0)),
+            drop_midstream_count: Arc::new(AtomicUsize::new(0)),
+            expire_old_path: Arc::new(AtomicBool::new(false)),
+            chunk_delay_ms: 0,
+        }
+    }
+
+    fn sha256_hex(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(&*self.payload);
+        hex::encode(h.finalize())
+    }
+}
+
+fn deterministic_payload(size: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(size);
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..size {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        buf.push((state >> 56) as u8);
+    }
+    buf
+}
+
+fn temp_workspace(tag: &str) -> (PathBuf, EngineConfig) {
+    let dir = std::env::temp_dir().join(format!("vayulyn-e2e-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    let cfg = EngineConfig {
+        default_download_dir: dir.join("downloads"),
+        database_path: dir.join("state.db"),
+        default_max_connections: 6,
+        min_split_bytes: 32 * 1024,
+        max_retries_per_segment: 6,
+        connect_timeout_secs: 5,
+        read_timeout_secs: 5,
+        use_system_proxy: false,
+        ..EngineConfig::default()
+    };
+    (dir, cfg)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn spawn_mock_server(behavior: MockBehavior) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local mock port");
+    let addr = listener.local_addr().expect("local addr");
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let b = behavior.clone();
+            tokio::spawn(async move {
+                let mut req_buf = vec![0u8; 8192];
+                let Ok(n) = socket.read(&mut req_buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let mut lines = req_text.lines();
+                let Some(first_line) = lines.next() else {
+                    return;
+                };
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+
+                let mut range_header: Option<String> = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            range_header = Some(v.trim().to_string());
+                        }
+                    }
+                }
+
+                // Redirect test route
+                if path == "/redirect" {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /file.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                // Expired link route
+                if path == "/expired" && b.expire_old_path.load(Ordering::SeqCst) {
+                    let resp =
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                // Simulate 429 rate-limiting on GET requests
+                if method == "GET"
+                    && range_header.as_deref() != Some("bytes=0-0")
+                    && decrement_if_positive(&b.fail_429_count)
+                {
+                    let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let total = b.payload.len();
+                let etag_header = b
+                    .etag
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .map_or_default(|e| format!("ETag: {e}\r\n"));
+                let cd_header = b
+                    .content_disposition
+                    .as_ref()
+                    .map_or_default(|cd| format!("Content-Disposition: {cd}\r\n"));
+
+                if method == "HEAD" {
+                    let ar = if b.supports_range {
+                        "Accept-Ranges: bytes\r\n"
+                    } else {
+                        "Accept-Ranges: none\r\n"
+                    };
+                    let cl = if b.advertise_length {
+                        format!("Content-Length: {total}\r\n")
+                    } else {
+                        String::new()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n{ar}{cl}{etag_header}{cd_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                let (status_line, start, end, extra_range) = if b.supports_range {
+                    if let Some(rh) = range_header.as_deref() {
+                        if let Some((s, e)) = parse_byte_range(rh, total) {
+                            (
+                                    "HTTP/1.1 206 Partial Content",
+                                    s,
+                                    e,
+                                    format!(
+                                        "Accept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{total}\r\n"
+                                    ),
+                                )
+                        } else {
+                            (
+                                "HTTP/1.1 200 OK",
+                                0,
+                                total.saturating_sub(1),
+                                "Accept-Ranges: bytes\r\n".to_string(),
+                            )
+                        }
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            0,
+                            total.saturating_sub(1),
+                            "Accept-Ranges: bytes\r\n".to_string(),
+                        )
+                    }
+                } else {
+                    ("HTTP/1.1 200 OK", 0, total.saturating_sub(1), String::new())
+                };
+
+                let slice = if total == 0 {
+                    &[][..]
+                } else {
+                    &b.payload[start..=end]
+                };
+
+                let cl = if b.advertise_length || b.supports_range {
+                    format!("Content-Length: {}\r\n", slice.len())
+                } else {
+                    String::new()
+                };
+
+                let header = format!(
+                    "{status_line}\r\n{extra_range}{cl}{etag_header}{cd_header}Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                // Decide if this connection should drop brutally mid-stream.
+                let drop_this = range_header.as_deref() != Some("bytes=0-0")
+                    && slice.len() > 8192
+                    && decrement_if_positive(&b.drop_midstream_count);
+
+                let send_len = if drop_this {
+                    slice.len() / 3
+                } else {
+                    slice.len()
+                };
+                for chunk in slice[..send_len].chunks(16 * 1024) {
+                    if socket.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                    if b.chunk_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(b.chunk_delay_ms)).await;
+                    }
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+fn decrement_if_positive(counter: &AtomicUsize) -> bool {
+    loop {
+        let cur = counter.load(Ordering::SeqCst);
+        if cur == 0 {
+            return false;
+        }
+        if counter
+            .compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("bytes=")?;
+    let (s_str, e_str) = rest.split_once('-')?;
+    let start = s_str.trim().parse::<usize>().ok()?;
+    let end = if e_str.trim().is_empty() {
+        total.saturating_sub(1)
+    } else {
+        e_str
+            .trim()
+            .parse::<usize>()
+            .ok()?
+            .min(total.saturating_sub(1))
+    };
+    if start <= end && start < total {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+#[tokio::test]
+async fn e2e_multi_segment_dynamic_bisection_matches_sha256() {
+    let behavior = MockBehavior::standard(1_536 * 1024); // 1.5 MiB
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("multiseg");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let mut req = DownloadRequest::new(format!("{base}/archive.tar.gz"));
+    req.expected_checksum = Some(ExpectedChecksum {
+        algorithm: ChecksumAlgorithm::Sha256,
+        hex_digest: expected_sha.clone(),
+    });
+
+    let done = engine
+        .download_now(req)
+        .await
+        .expect("download should succeed");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert_eq!(
+        done.verified_checksum.as_deref(),
+        Some(expected_sha.as_str())
+    );
+    assert!(done.final_path.exists());
+    assert!(!done.part_path.exists());
+
+    let segments = engine.get_segments(&done.id).expect("load segments");
+    assert!(
+        segments.len() >= 2,
+        "expected dynamic bisection into multiple segments"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_single_stream_fallback_when_no_range_and_unknown_length() {
+    let mut behavior = MockBehavior::standard(300 * 1024);
+    behavior.supports_range = false;
+    behavior.advertise_length = false;
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("single");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let done = engine
+        .download_now(DownloadRequest::new(format!("{base}/stream.bin")))
+        .await
+        .expect("single stream fallback should succeed");
+
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_redirect_and_malicious_content_disposition_sanitized() {
+    let mut behavior = MockBehavior::standard(128 * 1024);
+    behavior.content_disposition =
+        Some(r#"attachment; filename="../../Windows/System32/CON.zip""#.to_string());
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("redirect");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let done = engine
+        .download_now(DownloadRequest::new(format!("{base}/redirect")))
+        .await
+        .expect("redirect download should succeed");
+
+    assert_eq!(done.filename, "_CON.zip");
+    assert!(done.final_path.starts_with(dir.join("downloads")));
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_mid_stream_socket_drop_recovers_automatically() {
+    let behavior = MockBehavior::standard(512 * 1024);
+    behavior.drop_midstream_count.store(2, Ordering::SeqCst);
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("drop");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let done = engine
+        .download_now(DownloadRequest::new(format!("{base}/flaky.bin")))
+        .await
+        .expect("engine should recover from mid-stream socket drops");
+
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_http_429_rate_limit_triggers_aimd_backoff_and_succeeds() {
+    let behavior = MockBehavior::standard(512 * 1024);
+    behavior.fail_429_count.store(2, Ordering::SeqCst);
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("ratelimit");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let done = engine
+        .download_now(DownloadRequest::new(format!("{base}/limited.bin")))
+        .await
+        .expect("engine should survive 429 rate-limit responses");
+
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_pause_crash_and_resume_across_engine_restart_matches_sha256() {
+    let mut behavior = MockBehavior::standard(512 * 1024);
+    behavior.chunk_delay_ms = 25;
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("resume");
+    let engine1 = DownloadEngine::new(cfg.clone()).expect("init engine 1");
+
+    let rec = engine1
+        .add_download(DownloadRequest::new(format!("{base}/resumable.iso")))
+        .await
+        .expect("add download");
+
+    let e1_clone = engine1.clone();
+    let id = rec.id.clone();
+    let pause_trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = e1_clone.pause(&id).await;
+    });
+
+    let first_run = engine1.start_and_wait(&rec.id).await;
+    let _ = pause_trigger.await;
+    assert!(
+        matches!(first_run, Err(VayulynError::Paused)),
+        "expected pause signal to interrupt download cleanly"
+    );
+
+    // Drop engine1 completely to simulate closing/restarting the application.
+    drop(engine1);
+
+    // Boot a brand-new engine pointing at the exact same SQLite WAL database.
+    let engine2 = DownloadEngine::new(cfg).expect("init engine 2");
+    let resumed = engine2
+        .start_and_wait(&rec.id)
+        .await
+        .expect("resume across engine restart should succeed");
+
+    assert_eq!(resumed.status, DownloadStatus::Completed);
+    let actual_sha = compute_file_checksum(&resumed.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_resume_detects_etag_change_and_prevents_silent_corruption() {
+    let mut behavior = MockBehavior::standard(512 * 1024);
+    behavior.chunk_delay_ms = 25;
+    let etag_handle = Arc::clone(&behavior.etag);
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("etag");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let rec = engine
+        .add_download(DownloadRequest::new(format!("{base}/changing.bin")))
+        .await
+        .expect("add download");
+
+    let e_clone = engine.clone();
+    let id = rec.id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = e_clone.pause(&id).await;
+    });
+
+    let _ = engine.start_and_wait(&rec.id).await;
+
+    // Server silently replaces the file with a new ETag while download is paused.
+    *etag_handle.lock().expect("lock etag") = Some("\"vayulyn-etag-v2-changed\"".to_string());
+
+    let resume_res = engine.start_and_wait(&rec.id).await;
+    assert!(
+        matches!(resume_res, Err(VayulynError::RemoteFileChanged { .. })),
+        "resume must reject changed ETag to prevent silent file corruption"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_expired_link_403_and_smart_link_refresh_resumes_cleanly() {
+    let mut behavior = MockBehavior::standard(512 * 1024);
+    behavior.chunk_delay_ms = 25;
+    let expire_flag = Arc::clone(&behavior.expire_old_path);
+    let expected_sha = behavior.sha256_hex();
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("refresh");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let rec = engine
+        .add_download(DownloadRequest::new(format!("{base}/expired")))
+        .await
+        .expect("add download");
+
+    let e_clone = engine.clone();
+    let id = rec.id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = e_clone.pause(&id).await;
+    });
+    let _ = engine.start_and_wait(&rec.id).await;
+
+    // Expire the original signed link.
+    expire_flag.store(true, Ordering::SeqCst);
+    let expired_res = engine.start_and_wait(&rec.id).await;
+    assert!(matches!(expired_res, Err(VayulynError::LinkExpired { .. })));
+
+    // Use One-Click Smart Link Refresh to swap in a fresh signed URL.
+    engine
+        .refresh_link(&rec.id, &format!("{base}/fresh-token"), None)
+        .await
+        .expect("refresh link");
+
+    let done = engine
+        .start_and_wait(&rec.id)
+        .await
+        .expect("resuming after link refresh should succeed");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_checksum_mismatch_keeps_part_unfinalized_and_fails() {
+    let behavior = MockBehavior::standard(128 * 1024);
+    let base = spawn_mock_server(behavior).await;
+
+    let (dir, cfg) = temp_workspace("badhash");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let mut req = DownloadRequest::new(format!("{base}/corrupt.bin"));
+    req.expected_checksum = Some(ExpectedChecksum {
+        algorithm: ChecksumAlgorithm::Sha256,
+        hex_digest: "deadbeef".repeat(8),
+    });
+
+    let res = engine.download_now(req).await;
+    assert!(matches!(res, Err(VayulynError::ChecksumMismatch { .. })));
+    assert!(!dir.join("downloads").join("corrupt.bin").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

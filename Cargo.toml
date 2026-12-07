@@ -14,6 +14,23 @@ repository = "https://github.com/DeAlNu/vayulyn"
 keywords = ["download-manager", "downloader", "http", "rust", "cross-platform"]
 categories = ["network-programming", "command-line-utilities"]
 
+[workspace.dependencies]
+blake3 = "1.5"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream", "gzip", "brotli", "deflate", "http2"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net", "signal"] }
+tracing = "0.1"
+url = "2.5"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
@@ -21,3 +38,5 @@ unsafe_code = "forbid"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"

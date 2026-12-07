@@ -1,12 +1,24 @@
 //! `vayulyn-core` — Shared, memory-safe download engine for Vayulyn.
 //!
-//! This crate intentionally contains zero UI or OS-driver dependencies so the exact
-//! same engine can power Windows Desktop, Android, Linux, and CLI targets.
+//! This crate contains zero UI or OS-driver dependencies so the exact same engine
+//! powers Windows Desktop, Android, Linux, and CLI targets.
 
+pub mod checksum;
+pub mod config;
+pub mod engine;
+pub mod error;
+pub mod io;
 pub mod probe;
 pub mod sanitizer;
 pub mod segment;
+pub mod store;
+pub mod throttle;
 
+pub use checksum::{compute_file_checksum, verify_file_checksum};
+pub use config::{ChecksumAlgorithm, DownloadRequest, EngineConfig, ExpectedChecksum};
+pub use engine::{DownloadEngine, DownloadEvent, DownloadProgress};
+pub use error::{Result, VayulynError};
 pub use probe::ProbeMetadata;
 pub use sanitizer::sanitize_filename;
 pub use segment::{Segment, SegmentPlanner, SegmentStatus, DEFAULT_MIN_SPLIT_BYTES};
+pub use store::{DownloadRecord, DownloadStatus, StateStore};
