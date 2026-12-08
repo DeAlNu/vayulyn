@@ -2,14 +2,91 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --bg-canvas: #ffffff;
+  --bg-chrome: #f8f9fa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f1f3f5;
+  --bg-hover: #f4f6f8;
+  --bg-selected: #eef4ff;
+  --border: #e4e6ea;
+  --border-strong: #cfd4dc;
+  --text-primary: #111318;
+  --text-secondary: #4b5260;
+  --text-muted: #7a8291;
+  --accent: #2563eb;
+  --accent-soft: #eff4ff;
+  --accent-border: #bfdbfe;
+  --btn-primary-bg: #18181b;
+  --btn-primary-hover: #27272a;
+  --btn-primary-fg: #ffffff;
+  --success: #15803d;
+  --success-soft: #f0fdf4;
+  --success-border: #bbf7d0;
+  --warn: #b45309;
+  --warn-soft: #fffbeb;
+  --warn-border: #fde68a;
+  --danger: #b91c1c;
+  --danger-soft: #fef2f2;
+  --danger-border: #fecaca;
+  --bar-track: #e8eaee;
+  --backdrop: rgba(17, 19, 24, 0.35);
+}
+
+.dark {
+  --bg-canvas: #121315;
+  --bg-chrome: #18191c;
+  --bg-surface: #1d1f23;
+  --bg-subtle: #25282e;
+  --bg-hover: #21242a;
+  --bg-selected: #1b2538;
+  --border: #2a2d34;
+  --border-strong: #3b3f48;
+  --text-primary: #f2f3f5;
+  --text-secondary: #a6acb8;
+  --text-muted: #727886;
+  --accent: #3b82f6;
+  --accent-soft: #172540;
+  --accent-border: #1e3a5f;
+  --btn-primary-bg: #f4f4f5;
+  --btn-primary-hover: #e4e4e7;
+  --btn-primary-fg: #111318;
+  --success: #4ade80;
+  --success-soft: #11261a;
+  --success-border: #1f4d32;
+  --warn: #fbbf24;
+  --warn-soft: #292011;
+  --warn-border: #4d3917;
+  --danger: #f87171;
+  --danger-soft: #2b1416;
+  --danger-border: #522024;
+  --bar-track: #2a2d34;
+  --backdrop: rgba(0, 0, 0, 0.62);
+}
+
 @layer base {
+  html,
   body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
     overflow: hidden;
     user-select: none;
   }
+
+  input,
+  textarea,
+  select {
+    user-select: text;
+  }
 }
 
-/* Custom sleek scrollbar */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision hairline scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -18,9 +95,9 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
-  border-radius: 9999px;
+  background: var(--border-strong);
+  border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(56, 189, 248, 0.45);
+  background: var(--text-muted);
 }

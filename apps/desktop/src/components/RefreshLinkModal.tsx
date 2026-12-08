@@ -37,38 +37,43 @@ export const RefreshLinkModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: "var(--backdrop)" }}
+    >
+      <div className="w-full max-w-lg rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-lg">
+        <div className="flex items-center justify-between border-b border-[var(--border)] px-5 py-3.5">
           <div className="flex items-center gap-2">
-            <RefreshCw className="h-4 w-4 text-amber-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <RefreshCw className="h-4 w-4 text-[var(--warn)]" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               {t.modal.refreshTitle}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800"
+            className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4 p-5">
-          <p className="text-xs leading-relaxed text-slate-400">
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
             {t.modal.refreshDesc}
           </p>
-          <div className="rounded-xl bg-slate-950 p-3 text-xs">
-            <div className="font-medium text-slate-200">{record.filename}</div>
+          <div className="rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3 text-xs">
+            <div className="font-medium text-[var(--text-primary)]">
+              {record.filename}
+            </div>
             {record.referrer_page_url && (
-              <div className="mt-1 truncate text-cyan-400">
+              <div className="mt-1 truncate font-mono text-[11px] text-[var(--accent)]">
                 Origin: {record.referrer_page_url}
               </div>
             )}
           </div>
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-300">
+            <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
               {t.modal.newUrlLabel}
             </label>
             <input
@@ -78,26 +83,26 @@ export const RefreshLinkModal: React.FC<Props> = ({
               value={newUrl}
               onChange={(e) => setNewUrl(e.target.value)}
               placeholder="https://cdn.example.com/file?token=fresh..."
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-amber-400"
+              className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
             />
           </div>
           {error && (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+            <div className="rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
               {error}
             </div>
           )}
-          <div className="flex justify-end gap-2">
+          <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
             >
               {t.actions.cancel}
             </button>
             <button
               type="submit"
               disabled={busy || !newUrl.trim()}
-              className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+              className="rounded-md bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
             >
               {t.actions.refreshLink}
             </button>

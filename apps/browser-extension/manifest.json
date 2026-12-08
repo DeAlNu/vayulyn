@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Vayulyn Download Manager Integration",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Seamless download interception with 0-100% sensitivity slider, confirmation/silent modes, session cookie bridging, floating video button, HLS/DASH sniffing, and HTML Batch LinkGrabber for Vayulyn.",
   "permissions": [
     "downloads",

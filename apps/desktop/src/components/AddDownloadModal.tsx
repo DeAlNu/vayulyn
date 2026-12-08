@@ -10,7 +10,6 @@ import {
   Scissors,
   Search,
   ShieldCheck,
-  Sparkles,
   X,
   XCircle,
   Zap,
@@ -84,7 +83,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [probe, setProbe] = useState<ProbeMetadata | null>(null);
   const [probing, setProbing] = useState(false);
 
-  // Video / 1000+ Sites (yt-dlp) state — with Partial Clip & Selective Playlist
+  // Video / 1000+ Sites (yt-dlp) state
   const [mediaUrl, setMediaUrl] = useState(
     initialTab === "media" ? initialUrl : ""
   );
@@ -92,7 +91,9 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [installingYtdlp, setInstallingYtdlp] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<MediaExtractInfo | null>(null);
-  const [selectedFormat, setSelectedFormat] = useState("bestvideo+bestaudio/best");
+  const [selectedFormat, setSelectedFormat] = useState(
+    "bestvideo+bestaudio/best"
+  );
   const [audioOnly, setAudioOnly] = useState(false);
   const [clipStart, setClipStart] = useState("");
   const [clipEnd, setClipEnd] = useState("");
@@ -100,10 +101,12 @@ export const AddDownloadModal: React.FC<Props> = ({
     new Set()
   );
 
-  // JDownloader-Pro Batch / HTML LinkGrabber state
+  // Batch / HTML LinkGrabber state
   const [batchText, setBatchText] = useState(initialBatchText);
   const [grabbedLinks, setGrabbedLinks] = useState<GrabbedLink[]>([]);
-  const [verifiedMap, setVerifiedMap] = useState<Record<string, VerifiedLink>>({});
+  const [verifiedMap, setVerifiedMap] = useState<Record<string, VerifiedLink>>(
+    {}
+  );
   const [selectedBatchUrls, setSelectedBatchUrls] = useState<Set<string>>(
     new Set()
   );
@@ -121,8 +124,6 @@ export const AddDownloadModal: React.FC<Props> = ({
   ): Set<string> => {
     const entries = info.playlist_entries ?? [];
     if (entries.length === 0) return new Set();
-    // If the user opened a specific video inside a playlist (`/watch?v=VIDEO_ID&list=...`),
-    // only pre-select that 1 video by default so we NEVER accidentally blast 25 videos at once!
     const match = sourceUrl.match(/[?&]v=([A-Za-z0-9_-]{6,})/);
     if (match) {
       const current = entries.find((e) => e.url.includes(match[1]));
@@ -266,7 +267,7 @@ export const AddDownloadModal: React.FC<Props> = ({
     try {
       const updated = await api.installYtdlpSidecar();
       setSidecars(updated);
-      onNotify("yt-dlp installed cleanly into Vayulyn bin!");
+      onNotify("yt-dlp installed into Vayulyn bin.");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -280,7 +281,7 @@ export const AddDownloadModal: React.FC<Props> = ({
     try {
       const updated = await api.installFfmpegSidecar();
       setSidecars(updated);
-      onNotify("FFmpeg installed cleanly into Vayulyn bin! 1080p/4K MP4 muxing enabled.");
+      onNotify("FFmpeg installed into Vayulyn bin. 1080p/4K MP4 muxing ready.");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -343,12 +344,10 @@ export const AddDownloadModal: React.FC<Props> = ({
             );
             started += 1;
           } catch {
-            // Skip duplicates gracefully
+            // Skip duplicate gracefully
           }
         }
-        onNotify(
-          `Queued ${started} selected video(s) (max concurrent capped automatically).`
-        );
+        onNotify(`Queued ${started} selected video(s).`);
         onClose();
         return;
       }
@@ -362,7 +361,7 @@ export const AddDownloadModal: React.FC<Props> = ({
         saveDir.trim() || undefined
       );
       onNotify(
-        `Started media download${clipRange ? ` (clip ${clipRange})` : ""}: ${mediaInfo?.title ?? mediaUrl.trim()}`
+        `Started media download${clipRange ? ` (${clipRange})` : ""}: ${mediaInfo?.title ?? mediaUrl.trim()}`
       );
       onClose();
     } catch (err) {
@@ -409,7 +408,6 @@ export const AddDownloadModal: React.FC<Props> = ({
         nextMap[r.url] = r;
       }
       setVerifiedMap(nextMap);
-      // Automatically uncheck any confirmed-offline links so batch never fails needlessly!
       setSelectedBatchUrls((prev) => {
         const next = new Set(prev);
         for (const r of results) {
@@ -419,7 +417,7 @@ export const AddDownloadModal: React.FC<Props> = ({
       });
       const onlineCount = results.filter((r) => r.online).length;
       onNotify(
-        `Verified ${results.length} link(s): ${onlineCount} Online, ${results.length - onlineCount} Offline/Error.`
+        `Verified ${results.length} link(s): ${onlineCount} Online, ${results.length - onlineCount} Offline.`
       );
     } catch (err) {
       setError(String(err));
@@ -449,7 +447,7 @@ export const AddDownloadModal: React.FC<Props> = ({
         connections,
         startBatchNow
       );
-      onNotify(`Queued ${added.length} verified download(s) from LinkGrabber!`);
+      onNotify(`Queued ${added.length} download(s) from LinkGrabber.`);
       onClose();
     } catch (err) {
       setError(String(err));
@@ -477,41 +475,48 @@ export const AddDownloadModal: React.FC<Props> = ({
   };
 
   const playlistEntries = mediaInfo?.playlist_entries ?? [];
+  const inputClass =
+    "w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]";
+  const secondaryBtnClass =
+    "inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50";
+  const primaryBtnClass =
+    "inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-4 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] disabled:opacity-50";
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: "var(--backdrop)" }}
+    >
+      <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl">
         {/* Header + Tabs */}
-        <div className="border-b border-slate-800 px-5 pt-4 pb-3">
+        <div className="border-b border-[var(--border)] bg-[var(--bg-chrome)] px-5 pt-3.5 pb-3">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-400">
-                <Download className="h-4 w-4" />
-              </div>
-              <h2 className="text-base font-semibold text-slate-100">
+            <div className="flex items-center gap-2">
+              <Download className="h-4 w-4 text-[var(--text-secondary)]" />
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
                 {t.modal.addTitle}
               </h2>
             </div>
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+              className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
 
-          <div className="mt-3 grid grid-cols-3 gap-1.5 rounded-xl bg-slate-950 p-1">
+          <div className="mt-3 grid grid-cols-3 gap-1 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-0.5">
             <button
               type="button"
               onClick={() => {
                 setTab("direct");
                 setError(null);
               }}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition-colors ${
                 tab === "direct"
-                  ? "bg-cyan-500/20 text-cyan-300"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               <Download className="h-3.5 w-3.5" />
@@ -523,10 +528,10 @@ export const AddDownloadModal: React.FC<Props> = ({
                 setTab("media");
                 setError(null);
               }}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition-colors ${
                 tab === "media"
-                  ? "bg-cyan-500/20 text-cyan-300"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               <Film className="h-3.5 w-3.5" />
@@ -538,16 +543,16 @@ export const AddDownloadModal: React.FC<Props> = ({
                 setTab("batch");
                 setError(null);
               }}
-              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center justify-center gap-1.5 rounded py-1.5 text-xs font-medium transition-colors ${
                 tab === "batch"
-                  ? "bg-cyan-500/20 text-cyan-300"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               }`}
             >
               <Layers className="h-3.5 w-3.5" />
-              Batch LinkGrabber Pro
+              Batch LinkGrabber
               {grabbedLinks.length > 0 && (
-                <span className="rounded-full bg-cyan-500/25 px-1.5 text-[10px] font-bold text-cyan-200">
+                <span className="tabular-nums rounded bg-[var(--accent-soft)] px-1.5 text-[10px] font-semibold text-[var(--accent)]">
                   {grabbedLinks.length}
                 </span>
               )}
@@ -559,7 +564,7 @@ export const AddDownloadModal: React.FC<Props> = ({
           {tab === "direct" && (
             <form onSubmit={handleDirectSubmit} className="space-y-3.5">
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-300">
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                   {t.modal.urlLabel} (HTTP/HTTPS, `.m3u8` HLS AES-128, `.mpd` DASH)
                 </label>
                 <div className="flex gap-2">
@@ -570,13 +575,13 @@ export const AddDownloadModal: React.FC<Props> = ({
                     value={url}
                     onChange={(e) => setUrl(e.target.value)}
                     placeholder={t.modal.urlPlaceholder}
-                    className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} flex-1 font-mono`}
                   />
                   <button
                     type="button"
                     disabled={probing || !url.trim()}
                     onClick={handleProbeDirect}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    className={secondaryBtnClass}
                   >
                     {probing ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -589,30 +594,34 @@ export const AddDownloadModal: React.FC<Props> = ({
               </div>
 
               {probe && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-cyan-500/30 bg-cyan-950/30 px-3.5 py-2 text-xs text-cyan-100">
-                  <span className="font-semibold">
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] px-3 py-2 text-xs text-[var(--text-primary)]">
+                  <span className="tabular-nums font-mono font-semibold">
                     {formatBytes(probe.content_length)}
                   </span>
-                  <span className="text-slate-500">•</span>
+                  <span className="text-[var(--text-muted)]">·</span>
                   <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                      probe.supports_range
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : "bg-amber-500/20 text-amber-300"
-                    }`}
+                    className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                    style={{
+                      backgroundColor: probe.supports_range
+                        ? "var(--success-soft)"
+                        : "var(--warn-soft)",
+                      color: probe.supports_range
+                        ? "var(--success)"
+                        : "var(--warn)",
+                    }}
                   >
                     {probe.supports_range
                       ? t.inspector.multiSegment
                       : t.inspector.singleStream}
                   </span>
                   {probe.content_type && (
-                    <span className="truncate text-slate-300">
-                      • {probe.content_type}
+                    <span className="truncate text-[var(--text-secondary)]">
+                      · {probe.content_type}
                     </span>
                   )}
                   {probe.etag && (
-                    <span className="truncate font-mono text-[10px] text-slate-400">
-                      • ETag {probe.etag}
+                    <span className="truncate font-mono text-[10px] text-[var(--text-muted)]">
+                      · ETag {probe.etag}
                     </span>
                   )}
                 </div>
@@ -620,7 +629,7 @@ export const AddDownloadModal: React.FC<Props> = ({
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     {t.modal.filenameLabel}
                   </label>
                   <input
@@ -628,27 +637,29 @@ export const AddDownloadModal: React.FC<Props> = ({
                     value={filename}
                     onChange={(e) => setFilename(e.target.value)}
                     placeholder="auto"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                    className={inputClass}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     {t.modal.saveDirLabel}
                   </label>
                   <input
                     type="text"
                     value={saveDir}
                     onChange={(e) => setSaveDir(e.target.value)}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} font-mono`}
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     {t.modal.connectionsLabel}:{" "}
-                    <span className="font-mono text-cyan-400">{connections}</span>
+                    <span className="tabular-nums font-mono font-semibold text-[var(--text-primary)]">
+                      {connections}
+                    </span>
                   </label>
                   <input
                     type="range"
@@ -656,11 +667,11 @@ export const AddDownloadModal: React.FC<Props> = ({
                     max={32}
                     value={connections}
                     onChange={(e) => setConnections(Number(e.target.value))}
-                    className="mt-1.5 w-full accent-cyan-400"
+                    className="mt-1.5 w-full accent-[var(--accent)]"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     {t.modal.speedLimitLabel}
                   </label>
                   <input
@@ -669,14 +680,14 @@ export const AddDownloadModal: React.FC<Props> = ({
                     value={speedLimitKib}
                     onChange={(e) => setSpeedLimitKib(e.target.value)}
                     placeholder="0 = unlimited"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} tabular-nums`}
                   />
                 </div>
               </div>
 
               <div>
-                <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-                  <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                  <ShieldCheck className="h-3.5 w-3.5 text-[var(--success)]" />
                   {t.modal.checksumLabel}
                 </label>
                 <div className="flex gap-2">
@@ -685,7 +696,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                     onChange={(e) =>
                       setChecksumAlgo(e.target.value as ChecksumAlgorithm)
                     }
-                    className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-200 outline-none focus:border-cyan-500"
+                    className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                   >
                     <option value="sha256">SHA-256</option>
                     <option value="blake3">BLAKE3</option>
@@ -695,14 +706,14 @@ export const AddDownloadModal: React.FC<Props> = ({
                     value={checksumHex}
                     onChange={(e) => setChecksumHex(e.target.value)}
                     placeholder={t.modal.checksumPlaceholder}
-                    className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} flex-1 font-mono`}
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                     {t.modal.referrerLabel}
                   </label>
                   <input
@@ -710,37 +721,37 @@ export const AddDownloadModal: React.FC<Props> = ({
                     value={referrer}
                     onChange={(e) => setReferrer(e.target.value)}
                     placeholder="https://example.com/page"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} font-mono`}
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-300">
-                    Custom Headers (optional, <code>Key: Value</code> per line)
+                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                    Custom Headers (<code>Key: Value</code> per line)
                   </label>
                   <textarea
                     rows={2}
                     value={customHeadersText}
                     onChange={(e) => setCustomHeadersText(e.target.value)}
                     placeholder="Cookie: session=abc&#10;Referer: https://example.com"
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-[11px] text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} font-mono text-[11px]`}
                   />
                 </div>
               </div>
 
               {error && <ErrorBox msg={error} />}
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+                  className={secondaryBtnClass}
                 >
                   {t.actions.cancel}
                 </button>
                 <button
                   type="submit"
                   disabled={submitting || !url.trim()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110 disabled:opacity-50"
+                  className={primaryBtnClass}
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   {t.actions.startDownload}
@@ -752,35 +763,34 @@ export const AddDownloadModal: React.FC<Props> = ({
           {tab === "media" && (
             <form onSubmit={handleDownloadMedia} className="space-y-4">
               {sidecars && !sidecars.ytdlp_available && (
-                <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-950/30 p-3 text-xs text-amber-200">
+                <div className="flex items-center justify-between gap-3 rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] p-3 text-xs text-[var(--warn)]">
                   <div>
                     <div className="font-semibold">
                       Enable 1,000+ Video Sites (YouTube, TikTok, IG, X, Vimeo)
                     </div>
-                    <div className="mt-0.5 text-[11px] text-amber-300/80">
-                      Vayulyn can download official <code>yt-dlp.exe</code> into
-                      its private bin folder in 1 click.
+                    <div className="mt-0.5 text-[11px] opacity-85">
+                      Download official <code>yt-dlp.exe</code> into Vayulyn's private bin folder in 1 click.
                     </div>
                   </div>
                   <button
                     type="button"
                     disabled={installingYtdlp}
                     onClick={handleInstallYtdlp}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+                    className={primaryBtnClass}
                   >
                     {installingYtdlp ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
+                      <Download className="h-3.5 w-3.5" />
                     )}
-                    {installingYtdlp ? "Installing..." : "Auto-Install yt-dlp"}
+                    {installingYtdlp ? "Installing..." : "Install yt-dlp"}
                   </button>
                 </div>
               )}
 
               <div>
-                <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                  Video / Playlist / Audio URL (YouTube, TikTok, Instagram, Twitch, 1,000+ sites)
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                  Video / Playlist / Audio Page URL (1,000+ sites)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -789,7 +799,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                     value={mediaUrl}
                     onChange={(e) => setMediaUrl(e.target.value)}
                     placeholder="https://www.youtube.com/watch?v=... or playlist URL"
-                    className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                    className={`${inputClass} flex-1 font-mono`}
                   />
                   <button
                     type="button"
@@ -797,7 +807,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                       probing || !mediaUrl.trim() || !sidecars?.ytdlp_available
                     }
                     onClick={handleProbeMedia}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    className={secondaryBtnClass}
                   >
                     {probing ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -810,29 +820,29 @@ export const AddDownloadModal: React.FC<Props> = ({
               </div>
 
               {mediaInfo && (
-                <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950 p-3.5">
+                <div className="space-y-3 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3.5">
                   <div>
-                    <div className="text-sm font-semibold text-slate-100">
+                    <div className="text-sm font-semibold text-[var(--text-primary)]">
                       {mediaInfo.title}
                     </div>
-                    <div className="mt-0.5 text-xs text-slate-400">
+                    <div className="tabular-nums mt-0.5 text-xs text-[var(--text-muted)]">
                       {mediaInfo.uploader ?? "Unknown channel"}
                       {mediaInfo.duration_secs
-                        ? ` • ${formatDuration(mediaInfo.duration_secs)}`
+                        ? ` · ${formatDuration(mediaInfo.duration_secs)}`
                         : ""}
                       {playlistEntries.length > 0
-                        ? ` • Playlist (${playlistEntries.length} items)`
+                        ? ` · Playlist (${playlistEntries.length} items)`
                         : ""}
                     </div>
                   </div>
 
                   {/* Selective Playlist Checklist */}
                   {playlistEntries.length > 0 && (
-                    <div className="space-y-2 rounded-xl border border-cyan-500/30 bg-slate-900/90 p-2.5">
+                    <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-surface)] p-2.5">
                       <div className="flex items-center justify-between text-xs">
-                        <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300">
-                          <ListChecks className="h-3.5 w-3.5" />
-                          Selective Playlist ({selectedPlaylistUrls.size} /{" "}
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                          <ListChecks className="h-3.5 w-3.5 text-[var(--accent)]" />
+                          Playlist Items ({selectedPlaylistUrls.size} /{" "}
                           {playlistEntries.length} selected)
                         </span>
                         <div className="flex gap-2 text-[11px]">
@@ -843,41 +853,41 @@ export const AddDownloadModal: React.FC<Props> = ({
                                 new Set(playlistEntries.map((e) => e.url))
                               )
                             }
-                            className="text-cyan-400 hover:underline"
+                            className="font-medium text-[var(--accent)] hover:underline"
                           >
-                            All
+                            Select All
                           </button>
                           <button
                             type="button"
                             onClick={() => setSelectedPlaylistUrls(new Set())}
-                            className="text-slate-400 hover:underline"
+                            className="text-[var(--text-muted)] hover:underline"
                           >
                             None
                           </button>
                         </div>
                       </div>
-                      <div className="max-h-36 space-y-1 overflow-y-auto pr-1">
+                      <div className="max-h-36 divide-y divide-[var(--border)] overflow-y-auto rounded border border-[var(--border)]">
                         {playlistEntries.map((entry) => (
                           <label
                             key={entry.url}
-                            className="flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-2.5 py-1.5 text-xs hover:bg-slate-800/70"
+                            className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
                           >
                             <div className="flex min-w-0 items-center gap-2">
                               <input
                                 type="checkbox"
                                 checked={selectedPlaylistUrls.has(entry.url)}
                                 onChange={() => togglePlaylistUrl(entry.url)}
-                                className="accent-cyan-400"
+                                className="accent-[var(--accent)]"
                               />
-                              <span className="font-mono text-[10px] text-slate-500">
+                              <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
                                 #{entry.index}
                               </span>
-                              <span className="truncate text-slate-200">
+                              <span className="truncate text-[var(--text-primary)]">
                                 {entry.title}
                               </span>
                             </div>
                             {entry.duration_secs ? (
-                              <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                              <span className="tabular-nums shrink-0 font-mono text-[10px] text-[var(--text-muted)]">
                                 {formatDuration(entry.duration_secs)}
                               </span>
                             ) : null}
@@ -887,15 +897,15 @@ export const AddDownloadModal: React.FC<Props> = ({
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center gap-4">
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-300">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[var(--text-primary)]">
                       <input
                         type="checkbox"
                         checked={audioOnly}
                         onChange={(e) => setAudioOnly(e.target.checked)}
-                        className="accent-cyan-400"
+                        className="accent-[var(--accent)]"
                       />
-                      <Music className="h-3.5 w-3.5 text-cyan-400" />
+                      <Music className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
                       {sidecars?.ffmpeg_available
                         ? "Extract Audio Only (MP3)"
                         : "Extract Audio Only (M4A)"}
@@ -905,13 +915,12 @@ export const AddDownloadModal: React.FC<Props> = ({
                         type="button"
                         disabled={installingFfmpeg}
                         onClick={() => void handleInstallFfmpeg()}
-                        className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
-                        title="Download official FFmpeg into Vayulyn bin for lossless 1080p/4K MP4 merging & MP3 extraction"
+                        className="inline-flex items-center gap-1 rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--warn)] hover:brightness-95 disabled:opacity-50"
                       >
                         {installingFfmpeg ? (
                           <Loader2 className="h-3 w-3 animate-spin" />
                         ) : (
-                          <Sparkles className="h-3 w-3" />
+                          <Download className="h-3 w-3" />
                         )}
                         {installingFfmpeg
                           ? "Installing FFmpeg..."
@@ -922,13 +931,13 @@ export const AddDownloadModal: React.FC<Props> = ({
 
                   {!audioOnly && (
                     <div>
-                      <label className="mb-1 block text-xs font-medium text-slate-400">
-                        Stream / Quality Selection (Video+Audio, Video-Only, or Audio-Only)
+                      <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+                        Quality / Stream Selection
                       </label>
                       <select
                         value={selectedFormat}
                         onChange={(e) => setSelectedFormat(e.target.value)}
-                        className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                        className={inputClass}
                       >
                         <option value="bestvideo+bestaudio/best">
                           Best Available Video + Audio (Auto)
@@ -951,7 +960,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                                 : "Audio Only";
                           return (
                             <option key={f.format_id} value={f.format_id}>
-                              [{f.format_id}] {kindTag} • {f.resolution} ({f.ext}){" "}
+                              [{f.format_id}] {kindTag} · {f.resolution} ({f.ext}){" "}
                               {f.note}{" "}
                               {f.filesize ? `— ${formatBytes(f.filesize)}` : ""}
                             </option>
@@ -962,10 +971,10 @@ export const AddDownloadModal: React.FC<Props> = ({
                   )}
 
                   {/* Partial Clip Range */}
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-2.5">
-                    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-                      <Scissors className="h-3.5 w-3.5 text-cyan-400" />
-                      Partial Clip Time Range (optional — download only a specific section)
+                  <div className="rounded-md border border-[var(--border)] bg-[var(--bg-surface)] p-2.5">
+                    <div className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                      <Scissors className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                      Partial Clip Time Range (optional)
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       <input
@@ -973,14 +982,14 @@ export const AddDownloadModal: React.FC<Props> = ({
                         value={clipStart}
                         onChange={(e) => setClipStart(e.target.value)}
                         placeholder="Start (e.g. 00:30)"
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                        className={`${inputClass} font-mono`}
                       />
                       <input
                         type="text"
                         value={clipEnd}
                         onChange={(e) => setClipEnd(e.target.value)}
                         placeholder="End (e.g. 02:15)"
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+                        className={`${inputClass} font-mono`}
                       />
                     </div>
                   </div>
@@ -988,24 +997,24 @@ export const AddDownloadModal: React.FC<Props> = ({
               )}
 
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                   {t.modal.saveDirLabel}
                 </label>
                 <input
                   type="text"
                   value={saveDir}
                   onChange={(e) => setSaveDir(e.target.value)}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                  className={`${inputClass} font-mono`}
                 />
               </div>
 
               {error && <ErrorBox msg={error} />}
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                  className={secondaryBtnClass}
                 >
                   {t.actions.cancel}
                 </button>
@@ -1017,7 +1026,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                     !sidecars?.ytdlp_available ||
                     (playlistEntries.length > 0 && selectedPlaylistUrls.size === 0)
                   }
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-50"
+                  className={primaryBtnClass}
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   {playlistEntries.length > 0
@@ -1033,7 +1042,7 @@ export const AddDownloadModal: React.FC<Props> = ({
           {tab === "batch" && (
             <div className="space-y-3.5">
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">
+                <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                   Paste raw HTML (<code>&lt;a href="..."&gt;</code>), JSON, Markdown, clipboard text, or IDM patterns (<code>part_[01..10].zip</code>)
                 </label>
                 <textarea
@@ -1047,17 +1056,17 @@ export const AddDownloadModal: React.FC<Props> = ({
                     }
                   }}
                   placeholder='<a href="https://cdn.example.com/archive_[01..05].zip">Part</a>&#10;https://cdn.example.com/manual.pdf'
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-[11px] text-slate-100 outline-none focus:border-cyan-500"
+                  className={`${inputClass} font-mono text-[11px]`}
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-300">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
                   <input
                     type="checkbox"
                     checked={startBatchNow}
                     onChange={(e) => setStartBatchNow(e.target.checked)}
-                    className="accent-cyan-400"
+                    className="accent-[var(--accent)]"
                   />
                   Start immediately (uncheck to queue for Scheduler)
                 </label>
@@ -1066,7 +1075,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                     type="button"
                     onClick={() => void handleParseBatch()}
                     disabled={!batchText.trim()}
-                    className="rounded-xl border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    className={secondaryBtnClass}
                   >
                     Deep Parse HTML / Links
                   </button>
@@ -1074,7 +1083,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                     type="button"
                     onClick={() => void handleVerifyAllBatch()}
                     disabled={verifyingBatch || visibleBatchLinks.length === 0}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--success-border)] bg-[var(--success-soft)] px-3 py-1.5 text-xs font-medium text-[var(--success)] hover:brightness-95 disabled:opacity-50"
                   >
                     {verifyingBatch ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1089,8 +1098,7 @@ export const AddDownloadModal: React.FC<Props> = ({
               </div>
 
               {grabbedLinks.length > 0 && (
-                <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950 p-3">
-                  {/* Category Filter Pills & Selection Controls */}
+                <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap gap-1">
                       {(
@@ -1109,10 +1117,10 @@ export const AddDownloadModal: React.FC<Props> = ({
                           key={flt}
                           type="button"
                           onClick={() => setBatchFilter(flt)}
-                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold transition ${
+                          className={`rounded px-2 py-0.5 text-[10px] font-semibold transition-colors ${
                             batchFilter === flt
-                              ? "bg-cyan-500/25 text-cyan-300"
-                              : "bg-slate-900 text-slate-400 hover:text-slate-200"
+                              ? "bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]"
+                              : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                           }`}
                         >
                           {flt === "downloadable"
@@ -1132,7 +1140,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                             new Set(visibleBatchLinks.map((l) => l.url))
                           )
                         }
-                        className="text-cyan-400 hover:underline"
+                        className="font-medium text-[var(--accent)] hover:underline"
                       >
                         Select Visible
                       </button>
@@ -1147,24 +1155,23 @@ export const AddDownloadModal: React.FC<Props> = ({
                             )
                           )
                         }
-                        className="text-emerald-400 hover:underline"
+                        className="font-medium text-[var(--success)] hover:underline"
                       >
                         Online Only
                       </button>
                       <button
                         type="button"
                         onClick={() => setSelectedBatchUrls(new Set())}
-                        className="text-slate-400 hover:underline"
+                        className="text-[var(--text-muted)] hover:underline"
                       >
                         Clear
                       </button>
                     </div>
                   </div>
 
-                  {/* LinkGrabber Verification Table */}
-                  <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-800/80">
+                  <div className="max-h-56 overflow-y-auto rounded border border-[var(--border)] bg-[var(--bg-surface)]">
                     <table className="w-full text-left text-[11px]">
-                      <thead className="sticky top-0 bg-slate-900 text-[10px] text-slate-400">
+                      <thead className="sticky top-0 border-b border-[var(--border)] bg-[var(--bg-chrome)] text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                         <tr>
                           <th className="w-7 px-2 py-1.5"></th>
                           <th className="px-2 py-1.5">Filename / URL</th>
@@ -1173,7 +1180,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                           <th className="px-2 py-1.5">Status</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-slate-800/60">
+                      <tbody className="divide-y divide-[var(--border)]">
                         {visibleBatchLinks.map((item) => {
                           const v = verifiedMap[item.url];
                           const checked = selectedBatchUrls.has(item.url);
@@ -1183,10 +1190,10 @@ export const AddDownloadModal: React.FC<Props> = ({
                             <tr
                               key={item.url}
                               onClick={() => toggleBatchUrl(item.url)}
-                              className={`cursor-pointer transition ${
+                              className={`cursor-pointer transition-colors ${
                                 checked
-                                  ? "bg-cyan-950/25 hover:bg-cyan-950/40"
-                                  : "hover:bg-slate-900/80"
+                                  ? "bg-[var(--bg-selected)]"
+                                  : "hover:bg-[var(--bg-hover)]"
                               }`}
                             >
                               <td
@@ -1197,38 +1204,38 @@ export const AddDownloadModal: React.FC<Props> = ({
                                   type="checkbox"
                                   checked={checked}
                                   onChange={() => toggleBatchUrl(item.url)}
-                                  className="accent-cyan-400"
+                                  className="accent-[var(--accent)]"
                                 />
                               </td>
                               <td className="max-w-[260px] px-2 py-1.5">
-                                <div className="truncate font-medium text-slate-200">
+                                <div className="truncate font-medium text-[var(--text-primary)]">
                                   {displayName}
                                 </div>
-                                <div className="truncate font-mono text-[10px] text-slate-500">
+                                <div className="truncate font-mono text-[10px] text-[var(--text-muted)]">
                                   {item.url}
                                 </div>
                               </td>
-                              <td className="px-2 py-1.5 text-slate-400">
-                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px]">
+                              <td className="px-2 py-1.5">
+                                <span className="rounded border border-[var(--border)] bg-[var(--bg-chrome)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
                                   {displayCat}
                                 </span>
                               </td>
-                              <td className="px-2 py-1.5 font-mono text-slate-300">
+                              <td className="tabular-nums px-2 py-1.5 font-mono text-[var(--text-secondary)]">
                                 {v ? formatBytes(v.content_length) : "—"}
                               </td>
                               <td className="px-2 py-1.5">
                                 {v ? (
                                   v.online ? (
-                                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                    <span className="inline-flex items-center gap-1 rounded border border-[var(--success-border)] bg-[var(--success-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--success)]">
                                       <CheckCircle2 className="h-3 w-3" />
                                       Online
                                       {v.supports_range && (
-                                        <Zap className="h-2.5 w-2.5 text-cyan-300" />
+                                        <Zap className="h-2.5 w-2.5 text-[var(--accent)]" />
                                       )}
                                     </span>
                                   ) : (
                                     <span
-                                      className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300"
+                                      className="inline-flex items-center gap-1 rounded border border-[var(--danger-border)] bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger)]"
                                       title={v.error ?? "Unreachable"}
                                     >
                                       <XCircle className="h-3 w-3" />
@@ -1236,11 +1243,11 @@ export const AddDownloadModal: React.FC<Props> = ({
                                     </span>
                                   )
                                 ) : item.likely_downloadable ? (
-                                  <span className="text-[10px] text-slate-400">
+                                  <span className="text-[10px] text-[var(--text-muted)]">
                                     Unchecked
                                   </span>
                                 ) : (
-                                  <span className="text-[10px] text-amber-400/80">
+                                  <span className="text-[10px] text-[var(--warn)]">
                                     Web Asset
                                   </span>
                                 )}
@@ -1252,16 +1259,16 @@ export const AddDownloadModal: React.FC<Props> = ({
                     </table>
                   </div>
 
-                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <div className="tabular-nums flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
                     <span>
                       Selected:{" "}
-                      <strong className="text-cyan-300">
+                      <strong className="text-[var(--text-primary)]">
                         {selectedBatchUrls.size}
                       </strong>{" "}
                       / {grabbedLinks.length} links
                     </span>
                     {selectedBatchTotalBytes > 0 && (
-                      <span className="font-mono text-emerald-300">
+                      <span className="font-mono font-semibold text-[var(--success)]">
                         Verified Total: {formatBytes(selectedBatchTotalBytes)}
                       </span>
                     )}
@@ -1271,11 +1278,11 @@ export const AddDownloadModal: React.FC<Props> = ({
 
               {error && <ErrorBox msg={error} />}
 
-              <div className="flex justify-end gap-2 pt-2">
+              <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
                 <button
                   type="button"
                   onClick={onClose}
-                  className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800"
+                  className={secondaryBtnClass}
                 >
                   {t.actions.cancel}
                 </button>
@@ -1283,7 +1290,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                   type="button"
                   onClick={handleQueueBatch}
                   disabled={submitting || selectedBatchUrls.size === 0}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:brightness-110 disabled:opacity-50"
+                  className={primaryBtnClass}
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   Queue {selectedBatchUrls.size} Selected Download(s)
@@ -1298,7 +1305,7 @@ export const AddDownloadModal: React.FC<Props> = ({
 };
 
 const ErrorBox: React.FC<{ msg: string }> = ({ msg }) => (
-  <div className="rounded-xl border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+  <div className="rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
     {msg}
   </div>
 );

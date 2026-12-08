@@ -6,8 +6,8 @@ interface Props {
 }
 
 export const SpeedSparkline: React.FC<Props> = ({ samples }) => {
-  const width = 260;
-  const height = 56;
+  const width = 320;
+  const height = 64;
   const pad = 4;
   const points = samples.length >= 2 ? samples : [0, ...samples, 0];
   const maxVal = Math.max(1024, ...points);
@@ -24,29 +24,50 @@ export const SpeedSparkline: React.FC<Props> = ({ samples }) => {
   const peak = Math.max(0, ...samples);
 
   return (
-    <div className="relative overflow-hidden rounded-lg border border-slate-800/80 bg-slate-950/70 p-2">
+    <div className="rounded-md border border-[var(--border)] bg-[var(--bg-surface)] p-2.5">
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="h-14 w-full"
+        className="h-16 w-full"
         preserveAspectRatio="none"
       >
-        <defs>
-          <linearGradient id="vayulynSpark" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.45" />
-            <stop offset="100%" stopColor="#22d3ee" stopOpacity="0.02" />
-          </linearGradient>
-        </defs>
-        <path d={areaPath} fill="url(#vayulynSpark)" />
+        <line
+          x1={pad}
+          y1={height * 0.25}
+          x2={width - pad}
+          y2={height * 0.25}
+          stroke="var(--border)"
+          strokeWidth="0.8"
+          strokeDasharray="2 3"
+        />
+        <line
+          x1={pad}
+          y1={height * 0.5}
+          x2={width - pad}
+          y2={height * 0.5}
+          stroke="var(--border)"
+          strokeWidth="0.8"
+          strokeDasharray="2 3"
+        />
+        <line
+          x1={pad}
+          y1={height * 0.75}
+          x2={width - pad}
+          y2={height * 0.75}
+          stroke="var(--border)"
+          strokeWidth="0.8"
+          strokeDasharray="2 3"
+        />
+        <path d={areaPath} fill="var(--accent)" fillOpacity="0.1" />
         <path
           d={linePath}
           fill="none"
-          stroke="#38bdf8"
-          strokeWidth="2"
+          stroke="var(--accent)"
+          strokeWidth="1.75"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
       </svg>
-      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-400">
+      <div className="tabular-nums mt-1.5 flex items-center justify-between font-mono text-[11px] text-[var(--text-muted)]">
         <span>Peak: {formatBytes(peak)}/s</span>
         <span>Current: {formatBytes(samples[samples.length - 1] ?? 0)}/s</span>
       </div>

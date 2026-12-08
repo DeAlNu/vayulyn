@@ -6,6 +6,8 @@ interface Props {
   totalSize?: number | null;
   downloadedBytes: number;
   completed?: boolean;
+  failed?: boolean;
+  compact?: boolean;
 }
 
 export const SegmentBar: React.FC<Props> = ({
@@ -13,11 +15,20 @@ export const SegmentBar: React.FC<Props> = ({
   totalSize,
   downloadedBytes,
   completed,
+  failed,
+  compact = false,
 }) => {
+  const heightClass = compact ? "h-1.5" : "h-2";
+
   if (completed) {
     return (
-      <div className="h-3 w-full overflow-hidden rounded-full bg-slate-800/80 ring-1 ring-white/10">
-        <div className="h-full w-full bg-gradient-to-r from-emerald-500 to-teal-400" />
+      <div
+        className={`${heightClass} w-full overflow-hidden rounded-sm bg-[var(--bar-track)]`}
+      >
+        <div
+          className="h-full w-full"
+          style={{ backgroundColor: "var(--success)" }}
+        />
       </div>
     );
   }
@@ -28,17 +39,24 @@ export const SegmentBar: React.FC<Props> = ({
         ? Math.min(100, (downloadedBytes / totalSize) * 100)
         : 0;
     return (
-      <div className="h-3 w-full overflow-hidden rounded-full bg-slate-800/80 ring-1 ring-white/10">
+      <div
+        className={`${heightClass} w-full overflow-hidden rounded-sm bg-[var(--bar-track)]`}
+      >
         <div
-          className="h-full bg-gradient-to-r from-cyan-500 to-sky-400 transition-all duration-300"
-          style={{ width: `${pct}%` }}
+          className="h-full transition-all duration-200"
+          style={{
+            width: `${pct}%`,
+            backgroundColor: failed ? "var(--danger)" : "var(--accent)",
+          }}
         />
       </div>
     );
   }
 
   return (
-    <div className="relative h-3.5 w-full overflow-hidden rounded-full bg-slate-900/90 ring-1 ring-white/10">
+    <div
+      className={`relative ${heightClass} w-full overflow-hidden rounded-sm bg-[var(--bar-track)]`}
+    >
       {segments.map((seg) => {
         const leftPct = (seg.start / totalSize) * 100;
         const segLen = Math.max(1, seg.end - seg.start + 1);
@@ -47,24 +65,28 @@ export const SegmentBar: React.FC<Props> = ({
         const isDone = seg.status === "completed";
         const isActive = seg.status === "active";
 
+        const fillColor = failed
+          ? "var(--danger)"
+          : isDone
+            ? "var(--success)"
+            : isActive
+              ? "var(--accent)"
+              : "var(--warn)";
+
         return (
           <React.Fragment key={seg.id}>
-            {/* Segment boundary slot */}
             <div
-              className="absolute top-0 bottom-0 border-l border-slate-950/70"
+              className="absolute top-0 bottom-0 border-l border-[var(--bg-canvas)]/70"
               style={{ left: `${leftPct}%`, width: `${segWidthPct}%` }}
             />
-            {/* Downloaded filled portion */}
             {filledPct > 0 && (
               <div
-                className={`absolute top-0 bottom-0 transition-all duration-200 ${
-                  isDone
-                    ? "bg-emerald-500/90"
-                    : isActive
-                      ? "bg-gradient-to-r from-cyan-500 to-sky-300"
-                      : "bg-amber-400/80"
-                }`}
-                style={{ left: `${leftPct}%`, width: `${filledPct}%` }}
+                className="absolute top-0 bottom-0 transition-all duration-150"
+                style={{
+                  left: `${leftPct}%`,
+                  width: `${filledPct}%`,
+                  backgroundColor: fillColor,
+                }}
                 title={`Segment #${seg.id}: ${seg.status}`}
               />
             )}

@@ -1,20 +1,24 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Archive,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardCopy,
   ClipboardPaste,
   Clock,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
+  File,
   FileArchive,
   FileText,
   Film,
   FolderOpen,
-  Gauge,
   Globe,
+  Moon,
   Pause,
   Play,
   Plus,
@@ -22,11 +26,18 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sun,
   Terminal,
   Trash2,
   Waves,
 } from "lucide-react";
-import { api, formatBytes, formatDuration, formatEta, formatTimestamp } from "./api";
+import {
+  api,
+  formatBytes,
+  formatDuration,
+  formatEta,
+  formatTimestamp,
+} from "./api";
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { RefreshLinkModal } from "./components/RefreshLinkModal";
 import { SegmentBar } from "./components/SegmentBar";
@@ -55,20 +66,56 @@ type CategoryKey =
   | "program"
   | "document";
 
+type SortKey = "newest" | "name" | "size" | "progress";
+
 function classifyExt(filename: string): CategoryKey | null {
   const ext = filename.split(".").pop()?.toLowerCase() ?? "";
-  if (["mp4", "mkv", "webm", "mov", "avi", "m3u8", "ts"].includes(ext)) return "video";
-  if (["zip", "rar", "7z", "tar", "gz", "xz", "zst"].includes(ext)) return "archive";
-  if (["exe", "msi", "apk", "appimage", "deb", "rpm", "iso", "dmg"].includes(ext))
+  if (["mp4", "mkv", "webm", "mov", "avi", "m3u8", "ts"].includes(ext))
+    return "video";
+  if (["zip", "rar", "7z", "tar", "gz", "xz", "zst"].includes(ext))
+    return "archive";
+  if (
+    ["exe", "msi", "apk", "appimage", "deb", "rpm", "iso", "dmg"].includes(ext)
+  )
     return "program";
-  if (["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "epub", "txt", "md"].includes(ext))
+  if (
+    [
+      "pdf",
+      "doc",
+      "docx",
+      "xls",
+      "xlsx",
+      "ppt",
+      "pptx",
+      "epub",
+      "txt",
+      "md",
+    ].includes(ext)
+  )
     return "document";
   return null;
 }
 
+function FileTypeIcon({ filename }: { filename: string }) {
+  const cat = classifyExt(filename);
+  const cls = "h-4 w-4 text-[var(--text-secondary)]";
+  if (cat === "video") return <Film className={cls} />;
+  if (cat === "archive") return <Archive className={cls} />;
+  if (cat === "program") return <Cpu className={cls} />;
+  if (cat === "document") return <FileText className={cls} />;
+  return <File className={cls} />;
+}
+
 export default function App() {
   const [locale, setLocale] = useState<Locale>("en");
-  const [darkMode, setDarkMode] = useState(true);
+  // Default to calm, paper-white Light Mode (persisted in localStorage)
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("vayulyn-theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
   const [engineInfo, setEngineInfo] = useState<EngineInfo | null>(null);
   const [downloads, setDownloads] = useState<DownloadRecord[]>([]);
   const [liveProgress, setLiveProgress] = useState<
@@ -82,13 +129,20 @@ export default function App() {
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [category, setCategory] = useState<CategoryKey>("all");
+  const [sortBy, setSortBy] = useState<SortKey>("newest");
   const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+
   const [showAdd, setShowAdd] = useState(false);
-  const [addInitialTab, setAddInitialTab] = useState<"direct" | "media" | "batch">("direct");
+  const [addInitialTab, setAddInitialTab] = useState<
+    "direct" | "media" | "batch"
+  >("direct");
   const [addInitialUrl, setAddInitialUrl] = useState("");
   const [addInitialFilename, setAddInitialFilename] = useState("");
   const [addInitialReferrer, setAddInitialReferrer] = useState("");
-  const [addInitialHeaders, setAddInitialHeaders] = useState<Record<string, string> | undefined>(undefined);
+  const [addInitialHeaders, setAddInitialHeaders] = useState<
+    Record<string, string> | undefined
+  >(undefined);
   const [addInitialBatchText, setAddInitialBatchText] = useState("");
   const [addAutoProbe, setAddAutoProbe] = useState(false);
   const [addModalKey, setAddModalKey] = useState(0);
@@ -97,6 +151,7 @@ export default function App() {
     null
   );
   const [scheduledTime, setScheduledTime] = useState("");
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<
     "telemetry" | "segments" | "graph" | "logs"
   >("telemetry");
@@ -109,14 +164,19 @@ export default function App() {
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4500);
+    setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 4200);
   };
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
+    try {
+      localStorage.setItem("vayulyn-theme", darkMode ? "dark" : "light");
+    } catch {
+      // ignore storage errors
+    }
   }, [darkMode]);
 
-  // Queue Scheduler ticker (checks every 15s if HH:MM matches)
+  // Queue Scheduler ticker
   useEffect(() => {
     if (!scheduledTime) return;
     const timer = setInterval(() => {
@@ -126,12 +186,59 @@ export default function App() {
       if (`${hh}:${mm}` === scheduledTime) {
         setScheduledTime("");
         void api.startAllQueued().then((count) => {
-          notify(`Scheduler triggered: started ${count} queued download(s)!`);
+          notify(`Scheduler triggered: started ${count} queued download(s).`);
         });
       }
     }, 15_000);
     return () => clearInterval(timer);
   }, [scheduledTime]);
+
+  // Global keyboard shortcuts (Ctrl+N, Ctrl+K, Esc)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inEditable =
+        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
+      if (e.key === "Escape") {
+        setShowAdd(false);
+        setShowSettings(false);
+        setRefreshTarget(null);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setAddInitialTab("direct");
+        setAddInitialUrl("");
+        setAddInitialFilename("");
+        setAddInitialReferrer("");
+        setAddInitialHeaders(undefined);
+        setAddInitialBatchText("");
+        setAddAutoProbe(false);
+        setAddModalKey((k) => k + 1);
+        setShowAdd(true);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        return;
+      }
+      if (
+        !inEditable &&
+        !showAdd &&
+        !showSettings &&
+        !refreshTarget &&
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "v"
+      ) {
+        e.preventDefault();
+        void handlePasteClipboard();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showAdd, showSettings, refreshTarget]);
 
   useEffect(() => {
     let mounted = true;
@@ -154,10 +261,20 @@ export default function App() {
     void bootstrap();
 
     const onWindowError = (evt: ErrorEvent) => {
-      void api.logFrontendEvent("ERROR", "ui", evt.message || "Unhandled UI error", evt.error?.stack);
+      void api.logFrontendEvent(
+        "ERROR",
+        "ui",
+        evt.message || "Unhandled UI error",
+        evt.error?.stack
+      );
     };
     const onUnhandledRejection = (evt: PromiseRejectionEvent) => {
-      void api.logFrontendEvent("ERROR", "ui", "Unhandled promise rejection", String(evt.reason));
+      void api.logFrontendEvent(
+        "ERROR",
+        "ui",
+        "Unhandled promise rejection",
+        String(evt.reason)
+      );
     };
     window.addEventListener("error", onWindowError);
     window.addEventListener("unhandledrejection", onUnhandledRejection);
@@ -188,6 +305,7 @@ export default function App() {
                       ...d,
                       status: evt.status,
                       error_message: evt.error_message,
+                      updated_at: new Date().toISOString(),
                     }
                   : d
               )
@@ -355,9 +473,10 @@ export default function App() {
         return;
       }
       const single = (downloadable[0] ?? grabbed[0]).url;
-      const isVideoSite = /(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|vimeo\.com|twitch\.tv|x\.com)/i.test(
-        single
-      );
+      const isVideoSite =
+        /(youtube\.com|youtu\.be|tiktok\.com|instagram\.com|vimeo\.com|twitch\.tv|x\.com)/i.test(
+          single
+        );
       setAddInitialTab(isVideoSite ? "media" : "direct");
       setAddInitialUrl(single);
       setAddInitialFilename("");
@@ -374,9 +493,32 @@ export default function App() {
     }
   };
 
+  const categoryCounts = useMemo(() => {
+    const counts: Record<CategoryKey, number> = {
+      all: downloads.length,
+      active: 0,
+      completed: 0,
+      paused: 0,
+      video: 0,
+      archive: 0,
+      program: 0,
+      document: 0,
+    };
+    for (const d of downloads) {
+      if (["queued", "probing", "downloading", "verifying"].includes(d.status))
+        counts.active += 1;
+      if (d.status === "completed") counts.completed += 1;
+      if (["paused", "failed", "link_expired"].includes(d.status))
+        counts.paused += 1;
+      const extCat = classifyExt(d.filename);
+      if (extCat) counts[extCat] += 1;
+    }
+    return counts;
+  }, [downloads]);
+
   const filteredDownloads = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return downloads.filter((d) => {
+    const filtered = downloads.filter((d) => {
       if (
         q &&
         !d.filename.toLowerCase().includes(q) &&
@@ -399,7 +541,30 @@ export default function App() {
           return classifyExt(d.filename) === category;
       }
     });
-  }, [downloads, category, search]);
+
+    return [...filtered].sort((a, b) => {
+      if (sortBy === "name") return a.filename.localeCompare(b.filename);
+      if (sortBy === "size") return (b.total_size ?? 0) - (a.total_size ?? 0);
+      if (sortBy === "progress") {
+        const pa =
+          a.status === "completed"
+            ? 1
+            : a.total_size
+              ? a.downloaded_bytes / a.total_size
+              : 0;
+        const pb =
+          b.status === "completed"
+            ? 1
+            : b.total_size
+              ? b.downloaded_bytes / b.total_size
+              : 0;
+        return pb - pa;
+      }
+      return (
+        new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+      );
+    });
+  }, [downloads, category, search, sortBy]);
 
   const selected = useMemo(
     () => downloads.find((d) => d.id === selectedId) ?? null,
@@ -434,24 +599,57 @@ export default function App() {
     const updated = await api.updateEngineSettings(payload);
     setEngineInfo(updated);
     setScheduledTime(nextScheduledTime);
-    notify("Engine configuration & tuning saved to settings.json.");
+    notify("Engine configuration saved.");
   };
 
   const handleResetOptimal = async (): Promise<EngineInfo> => {
     const optimal = await api.resetOptimalSettings();
     setEngineInfo(optimal);
     setScheduledTime("");
-    notify("Restored Vayulyn benchmarked optimal defaults.");
+    notify("Restored optimal defaults.");
     return optimal;
+  };
+
+  const handlePauseAll = async () => {
+    const active = downloads.filter((d) =>
+      ["downloading", "queued", "probing"].includes(d.status)
+    );
+    for (const d of active) {
+      await api.pauseDownload(d.id).catch(() => {});
+    }
+    if (active.length > 0) notify(`Paused ${active.length} active download(s).`);
+  };
+
+  const handleStartAll = async () => {
+    const started = await api.startAllQueued().catch(() => 0);
+    if (started > 0) notify(`Resumed ${started} download(s).`);
+  };
+
+  const handleClearCompleted = async () => {
+    const done = downloads.filter((d) => d.status === "completed");
+    for (const d of done) {
+      await api.deleteDownload(d.id, false).catch(() => {});
+    }
+    if (done.length > 0)
+      notify(`Cleared ${done.length} completed item(s) from list.`);
   };
 
   const handleCopyDiagnosticReport = async () => {
     try {
       const report = await api.getDiagnosticReport();
       await navigator.clipboard.writeText(report);
-      notify("Diagnostic report copied to clipboard! Ready to paste for debugging.");
+      notify("Diagnostic report copied to clipboard.");
     } catch (err) {
-      notify(`Failed to copy diagnostic report: ${String(err)}`);
+      notify(`Failed to copy report: ${String(err)}`);
+    }
+  };
+
+  const handleCopyUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      notify("URL copied to clipboard.");
+    } catch {
+      // ignore
     }
   };
 
@@ -482,407 +680,562 @@ export default function App() {
     }
   };
 
-  const sidebarItems: {
-    key: CategoryKey;
-    icon: React.ReactNode;
-    label: string;
-  }[] = [
-    { key: "all", icon: <Download className="h-4 w-4" />, label: t.categories.all },
-    { key: "active", icon: <Activity className="h-4 w-4" />, label: t.categories.active },
-    { key: "completed", icon: <CheckCircle2 className="h-4 w-4" />, label: t.categories.completed },
-    { key: "paused", icon: <Pause className="h-4 w-4" />, label: t.categories.paused },
-    { key: "video", icon: <Film className="h-4 w-4" />, label: t.categories.video },
-    { key: "archive", icon: <Archive className="h-4 w-4" />, label: t.categories.archive },
-    { key: "program", icon: <Cpu className="h-4 w-4" />, label: t.categories.program },
-    { key: "document", icon: <FileText className="h-4 w-4" />, label: t.categories.document },
+  const transferNav: { key: CategoryKey; icon: React.ReactNode; label: string }[] = [
+    { key: "all", icon: <Download className="h-3.5 w-3.5" />, label: t.categories.all },
+    { key: "active", icon: <Activity className="h-3.5 w-3.5" />, label: t.categories.active },
+    { key: "completed", icon: <CheckCircle2 className="h-3.5 w-3.5" />, label: t.categories.completed },
+    { key: "paused", icon: <Pause className="h-3.5 w-3.5" />, label: t.categories.paused },
   ];
 
+  const categoryNav: { key: CategoryKey; icon: React.ReactNode; label: string }[] = [
+    { key: "video", icon: <Film className="h-3.5 w-3.5" />, label: t.categories.video },
+    { key: "archive", icon: <Archive className="h-3.5 w-3.5" />, label: t.categories.archive },
+    { key: "program", icon: <Cpu className="h-3.5 w-3.5" />, label: t.categories.program },
+    { key: "document", icon: <FileText className="h-3.5 w-3.5" />, label: t.categories.document },
+  ];
+
+  const openNewModal = (tab: "direct" | "media" | "batch" = "direct") => {
+    setAddInitialTab(tab);
+    setAddInitialUrl("");
+    setAddInitialFilename("");
+    setAddInitialReferrer("");
+    setAddInitialHeaders(undefined);
+    setAddInitialBatchText("");
+    setAddAutoProbe(false);
+    setAddModalKey((k) => k + 1);
+    setShowAdd(true);
+  };
+
   return (
-    <div
-      className={`flex h-screen flex-col ${
-        darkMode
-          ? "bg-slate-950 text-slate-100"
-          : "bg-slate-100 text-slate-900"
-      }`}
-    >
-      {/* Top Toolbar */}
-      <header
-        className={`flex items-center justify-between border-b px-4 py-3 ${
-          darkMode
-            ? "border-slate-800/90 bg-slate-900/80"
-            : "border-slate-200 bg-white"
-        }`}
-      >
-        <div className="flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400 via-sky-500 to-indigo-600 text-slate-950 shadow-lg shadow-cyan-500/20">
-            <Waves className="h-5 w-5" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-base font-bold tracking-tight">Vayulyn</h1>
-              <span className="rounded-md bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-400">
-                v{engineInfo?.version ?? "0.7.0"}
-              </span>
-              {scheduledTime && (
-                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
-                  <Clock className="h-3 w-3" /> {scheduledTime}
-                </span>
-              )}
+    <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Left Navigation Sidebar */}
+      <aside className="flex w-56 shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-chrome)]">
+        {/* Brand Header */}
+        <div className="flex h-12 items-center justify-between border-b border-[var(--border)] px-3.5">
+          <div className="flex items-center gap-2">
+            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]">
+              <Waves className="h-3.5 w-3.5" />
             </div>
-            <p className="text-[11px] text-slate-400">{t.tagline}</p>
+            <span className="text-sm font-semibold tracking-tight text-[var(--text-primary)]">
+              Vayulyn
+            </span>
           </div>
+          <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
+            v{engineInfo?.version ?? "0.8.0"}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative hidden w-56 md:block">
-            <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-slate-400" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t.searchPlaceholder}
-              className={`w-full rounded-xl border py-1.5 pr-3 pl-8 text-xs outline-none focus:border-cyan-500 ${
-                darkMode
-                  ? "border-slate-800 bg-slate-950 text-slate-100"
-                  : "border-slate-300 bg-slate-50 text-slate-900"
-              }`}
-            />
+        {/* Nav Groups */}
+        <div className="flex-1 overflow-y-auto px-2.5 py-3">
+          <div className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Transfers
           </div>
-
-          <button
-            type="button"
-            onClick={() => void handlePasteClipboard()}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-700/80 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300"
-            title="Grab URL from Clipboard (Direct, YouTube/1000+ Sites, or Batch)"
-          >
-            <ClipboardPaste className="h-3.5 w-3.5" />
-            Paste URL
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setLocale(locale === "en" ? "id" : "en")}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-700/80 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300"
-            title="Switch Language (EN / ID)"
-          >
-            <Globe className="h-3.5 w-3.5" />
-            {locale.toUpperCase()}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowSettings(true)}
-            className="rounded-xl border border-slate-700/80 p-1.5 text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300"
-            title={t.settings}
-          >
-            <Settings className="h-4 w-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setAddInitialTab("direct");
-              setAddInitialUrl("");
-              setShowAdd(true);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 hover:brightness-110"
-          >
-            <Plus className="h-4 w-4" />
-            {t.newDownload}
-          </button>
-        </div>
-      </header>
-
-      {toast && (
-        <div className="border-b border-cyan-500/30 bg-cyan-950/60 px-4 py-2 text-xs text-cyan-200">
-          {toast}
-        </div>
-      )}
-
-      {/* Main Content */}
-      <div className="flex min-h-0 flex-1">
-        {/* Sidebar */}
-        <aside
-          className={`flex w-52 shrink-0 flex-col border-r p-3 ${
-            darkMode
-              ? "border-slate-800/90 bg-slate-900/40"
-              : "border-slate-200 bg-white/70"
-          }`}
-        >
-          <nav className="space-y-1">
-            {sidebarItems.map((item) => {
+          <nav className="space-y-0.5">
+            {transferNav.map((item) => {
               const active = category === item.key;
+              const count = categoryCounts[item.key];
               return (
                 <button
                   key={item.key}
                   type="button"
                   onClick={() => setCategory(item.key)}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                  className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors ${
                     active
-                      ? "bg-cyan-500/15 text-cyan-400"
-                      : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-200"
+                      ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border)]"
+                      : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                   }`}
                 >
-                  {item.icon}
-                  <span className="truncate">{item.label}</span>
+                  <span className="flex items-center gap-2 truncate">
+                    <span
+                      className={
+                        active
+                          ? "text-[var(--accent)]"
+                          : "text-[var(--text-muted)]"
+                      }
+                    >
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {count > 0 && (
+                    <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
+                      {count}
+                    </span>
+                  )}
                 </button>
               );
             })}
           </nav>
 
-          <div className="mt-auto space-y-1 rounded-xl border border-slate-800/80 bg-slate-900/70 p-3 text-xs">
-            <div className="flex items-center justify-between text-slate-400">
-              <span className="inline-flex items-center gap-1.5">
-                <Gauge className="h-3.5 w-3.5 text-cyan-400" />
-                Speed
-              </span>
-              <span className="font-mono font-semibold text-cyan-300">
-                {formatBytes(totalLiveSpeed)}/s
-              </span>
+          <div className="mt-5 mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+            Categories
+          </div>
+          <nav className="space-y-0.5">
+            {categoryNav.map((item) => {
+              const active = category === item.key;
+              const count = categoryCounts[item.key];
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => setCategory(item.key)}
+                  className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs transition-colors ${
+                    active
+                      ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] shadow-sm ring-1 ring-[var(--border)]"
+                      : "font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  <span className="flex items-center gap-2 truncate">
+                    <span
+                      className={
+                        active
+                          ? "text-[var(--accent)]"
+                          : "text-[var(--text-muted)]"
+                      }
+                    >
+                      {item.icon}
+                    </span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {count > 0 && (
+                    <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* Sidebar Status Footer */}
+        <div className="border-t border-[var(--border)] px-3 py-2.5 text-[11px]">
+          <div className="flex items-center justify-between">
+            <span className="text-[var(--text-muted)]">Throughput</span>
+            <span className="tabular-nums font-mono font-semibold text-[var(--text-primary)]">
+              {formatBytes(totalLiveSpeed)}/s
+            </span>
+          </div>
+          {engineInfo?.global_speed_limit_bps ? (
+            <div className="tabular-nums mt-0.5 font-mono text-[10px] text-[var(--warn)]">
+              Cap: {formatBytes(engineInfo.global_speed_limit_bps)}/s
             </div>
-            {engineInfo?.global_speed_limit_bps ? (
-              <div className="text-[11px] text-amber-400">
-                Cap: {formatBytes(engineInfo.global_speed_limit_bps)}/s
-              </div>
-            ) : null}
-            <div className="text-[10px] text-slate-500">
-              Bridge: 127.0.0.1:47892
+          ) : null}
+          {scheduledTime && (
+            <div className="mt-1 inline-flex items-center gap-1 font-mono text-[10px] text-[var(--warn)]">
+              <Clock className="h-3 w-3" /> Queue @ {scheduledTime}
+            </div>
+          )}
+          <div className="mt-2 flex items-center justify-between border-t border-[var(--border)] pt-2">
+            <span
+              className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]"
+              title="Browser extension companion bridge active"
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: "var(--success)" }}
+              />
+              127.0.0.1:47892
+            </span>
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              title={darkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
+            >
+              {darkMode ? (
+                <Sun className="h-3.5 w-3.5" />
+              ) : (
+                <Moon className="h-3.5 w-3.5" />
+              )}
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content Shell */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Top Utility Toolbar */}
+        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg-surface)] px-4">
+          {/* Left: Search + Sort + Queue Controls */}
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="relative w-56">
+              <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-[var(--text-muted)]" />
+              <input
+                ref={searchRef}
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={`${t.searchPlaceholder} (Ctrl+K)`}
+                className="w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-chrome)] py-1 pr-2.5 pl-8 text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:bg-[var(--bg-surface)]"
+              />
+            </div>
+
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as SortKey)}
+              className="hidden rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--text-secondary)] outline-none focus:border-[var(--accent)] lg:block"
+              title="Sort downloads"
+            >
+              <option value="newest">Sort: Newest</option>
+              <option value="name">Sort: Name</option>
+              <option value="size">Sort: Size</option>
+              <option value="progress">Sort: Progress</option>
+            </select>
+
+            <div className="hidden h-4 w-px bg-[var(--border)] sm:block" />
+
+            <div className="hidden items-center gap-1 sm:flex">
+              <button
+                type="button"
+                onClick={() => void handleStartAll()}
+                className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                title="Resume all queued/paused"
+              >
+                <Play className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePauseAll()}
+                className="rounded-md p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                title="Pause all active"
+              >
+                <Pause className="h-3.5 w-3.5" />
+              </button>
+              {categoryCounts.completed > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleClearCompleted()}
+                  className="rounded-md px-2 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  title="Clear completed items from list (keeps files on disk)"
+                >
+                  Clear Done
+                </button>
+              )}
             </div>
           </div>
-        </aside>
 
-        {/* Queue List + Inspector */}
-        <main className="flex min-w-0 flex-1 flex-col">
-          <div className="flex-1 overflow-y-auto p-4">
+          {/* Right: Paste, Lang, Settings, Primary New Download */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handlePasteClipboard()}
+              className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              title="Smart Paste URL or HTML from Clipboard (Ctrl+V)"
+            >
+              <ClipboardPaste className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Paste</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setLocale(locale === "en" ? "id" : "en")}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              title="Switch Language (EN / ID)"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              {locale.toUpperCase()}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              title={t.settings}
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => openNewModal("direct")}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)]"
+              title="Add New Download (Ctrl+N)"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {t.newDownload}
+            </button>
+          </div>
+        </header>
+
+        {toast && (
+          <div className="flex items-center justify-between border-b border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-1.5 text-xs text-[var(--accent)]">
+            <span className="font-medium">{toast}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              className="text-[11px] opacity-70 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Transfer List Viewport */}
+        <main className="flex min-h-0 flex-1 flex-col">
+          <div className="flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
             {filteredDownloads.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center text-center">
-                <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-cyan-500/10 text-cyan-400 ring-1 ring-cyan-500/20">
-                  <Waves className="h-7 w-7" />
+              <div className="flex h-full flex-col items-center justify-center px-6 text-center">
+                <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--bg-chrome)] text-[var(--text-secondary)]">
+                  <Download className="h-5 w-5" />
                 </div>
-                <h2 className="text-base font-semibold">{t.emptyTitle}</h2>
-                <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-400">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                  {t.emptyTitle}
+                </h2>
+                <p className="mt-1 max-w-md text-xs leading-relaxed text-[var(--text-muted)]">
                   {t.emptyHint}
                 </p>
-                <div className="mt-5 flex gap-2">
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setAddInitialTab("direct");
-                      setAddInitialUrl("");
-                      setShowAdd(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                    onClick={() => openNewModal("direct")}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--btn-primary-bg)] px-3.5 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)]"
                   >
-                    <Plus className="h-4 w-4" />
+                    <Plus className="h-3.5 w-3.5" />
                     {t.newDownload}
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setAddInitialTab("media");
-                      setAddInitialUrl("");
-                      setShowAdd(true);
-                    }}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+                    onClick={() => openNewModal("media")}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
                   >
-                    <Film className="h-4 w-4 text-cyan-400" />
-                    Video (1,000+ Sites)
+                    <Film className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    Video / Playlist
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => openNewModal("batch")}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <ClipboardPaste className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                    Batch LinkGrabber
+                  </button>
+                </div>
+                <div className="mt-4 font-mono text-[10px] text-[var(--text-muted)]">
+                  Shortcuts: Ctrl+N New · Ctrl+V Smart Paste · Ctrl+K Search
                 </div>
               </div>
             ) : (
-              <div className="space-y-2.5">
-                {filteredDownloads.map((dl) => {
-                  const prog = liveProgress[dl.id];
-                  const segs = prog?.segments ?? savedSegments[dl.id] ?? [];
-                  const isSelected = dl.id === selectedId;
-                  const isZip = dl.filename.toLowerCase().endsWith(".zip");
-                  const pct =
-                    dl.total_size && dl.total_size > 0
-                      ? Math.min(
-                          100,
-                          Math.round((dl.downloaded_bytes / dl.total_size) * 100)
-                        )
-                      : dl.status === "completed"
-                        ? 100
-                        : 0;
+              <div>
+                {/* Crisp Sticky Column Header */}
+                <div className="sticky top-0 z-10 grid grid-cols-12 items-center gap-3 border-b border-[var(--border)] bg-[var(--bg-chrome)] px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  <div className="col-span-5">File</div>
+                  <div className="col-span-3">Progress</div>
+                  <div className="col-span-2 text-right">Speed / ETA</div>
+                  <div className="col-span-2 text-right">Actions</div>
+                </div>
 
-                  return (
-                    <div
-                      key={dl.id}
-                      onClick={() => setSelectedId(dl.id)}
-                      className={`cursor-pointer rounded-2xl border p-3.5 transition-all ${
-                        isSelected
-                          ? "border-cyan-500/60 bg-slate-900/95 shadow-lg shadow-cyan-950/30"
-                          : darkMode
-                            ? "border-slate-800/80 bg-slate-900/50 hover:border-slate-700"
-                            : "border-slate-200 bg-white hover:border-slate-300"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate text-sm font-semibold">
-                              {dl.filename}
-                            </span>
-                            <StatusBadge
-                              status={dl.status}
-                              label={t.status[dl.status]}
-                            />
-                            {dl.verified_checksum && (
-                              <span
-                                className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300"
-                                title={dl.verified_checksum}
-                              >
-                                <ShieldCheck className="h-3 w-3" />
-                                Verified
-                              </span>
-                            )}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400">
-                            <span className="font-mono">
-                              {formatBytes(dl.downloaded_bytes)} /{" "}
-                              {formatBytes(dl.total_size)} ({pct}%)
-                            </span>
-                            {dl.status === "downloading" && prog && (
-                              <>
-                                <span className="font-mono text-cyan-400">
-                                  {formatBytes(prog.speed_bps)}/s
-                                </span>
-                                {prog.avg_speed_bps ? (
-                                  <span className="font-mono text-slate-400">
-                                    avg {formatBytes(prog.avg_speed_bps)}/s
-                                  </span>
-                                ) : null}
-                                <span>ETA {formatEta(prog.eta_secs)}</span>
-                                <span>
-                                  {prog.active_connections}/{dl.max_connections} conns
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        </div>
+                {/* High-Density Hairline Transfer Rows */}
+                <div className="divide-y divide-[var(--border)]">
+                  {filteredDownloads.map((dl) => {
+                    const prog = liveProgress[dl.id];
+                    const segs = prog?.segments ?? savedSegments[dl.id] ?? [];
+                    const isSelected = dl.id === selectedId;
+                    const isZip = dl.filename.toLowerCase().endsWith(".zip");
+                    const isFailed =
+                      dl.status === "failed" || dl.status === "link_expired";
+                    const pct =
+                      dl.total_size && dl.total_size > 0
+                        ? Math.min(
+                            100,
+                            Math.round((dl.downloaded_bytes / dl.total_size) * 100)
+                          )
+                        : dl.status === "completed"
+                          ? 100
+                          : 0;
 
-                        <div
-                          className="flex shrink-0 items-center gap-1"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          {dl.status === "downloading" ? (
-                            <button
-                              type="button"
-                              onClick={() => void api.pauseDownload(dl.id)}
-                              className="rounded-lg bg-slate-800 p-1.5 text-amber-300 hover:bg-slate-700"
-                              title={t.actions.pause}
-                            >
-                              <Pause className="h-3.5 w-3.5" />
-                            </button>
-                          ) : dl.status === "completed" ? (
-                            <>
-                              {isZip && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void handleExtractZip(dl.final_path)
-                                  }
-                                  className="rounded-lg bg-slate-800 p-1.5 text-violet-300 hover:bg-slate-700"
-                                  title="Extract ZIP safely"
+                    return (
+                      <div
+                        key={dl.id}
+                        onClick={() => setSelectedId(dl.id)}
+                        className={`group cursor-pointer px-4 py-2.5 transition-colors ${
+                          isSelected
+                            ? "bg-[var(--bg-selected)]"
+                            : "bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        <div className="grid grid-cols-12 items-center gap-3">
+                          {/* File & Status */}
+                          <div className="col-span-5 flex min-w-0 items-center gap-2.5">
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--bg-chrome)]">
+                              <FileTypeIcon filename={dl.filename} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className="truncate text-xs font-semibold text-[var(--text-primary)]"
+                                  title={dl.filename}
                                 >
-                                  <FileArchive className="h-3.5 w-3.5" />
-                                </button>
+                                  {dl.filename}
+                                </span>
+                                {dl.verified_checksum && (
+                                  <span
+                                    className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-[var(--success)]"
+                                    title={`Verified: ${dl.verified_checksum}`}
+                                  >
+                                    <ShieldCheck className="h-3 w-3" />
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                                <StatusBadge
+                                  status={dl.status}
+                                  label={t.status[dl.status]}
+                                />
+                                <span className="tabular-nums font-mono">
+                                  {formatBytes(dl.downloaded_bytes)} /{" "}
+                                  {formatBytes(dl.total_size)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Progress Bar + Percentage */}
+                          <div className="col-span-3 space-y-1">
+                            <div className="tabular-nums flex items-center justify-between font-mono text-[10px] text-[var(--text-secondary)]">
+                              <span>{pct}%</span>
+                              {dl.status === "downloading" && prog && (
+                                <span className="text-[var(--text-muted)]">
+                                  {prog.active_connections}/{dl.max_connections}{" "}
+                                  conn
+                                </span>
                               )}
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void api.openFileInOs(dl.final_path)
-                                }
-                                className="rounded-lg bg-slate-800 p-1.5 text-emerald-300 hover:bg-slate-700"
-                                title={t.actions.openFile}
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void api.revealInExplorer(dl.final_path)
-                                }
-                                className="rounded-lg bg-slate-800 p-1.5 text-cyan-300 hover:bg-slate-700"
-                                title={t.actions.openFolder}
-                              >
-                                <FolderOpen className="h-3.5 w-3.5" />
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => void api.resumeDownload(dl.id)}
-                              className="rounded-lg bg-slate-800 p-1.5 text-cyan-300 hover:bg-slate-700"
-                              title={t.actions.resume}
-                            >
-                              <Play className="h-3.5 w-3.5" />
-                            </button>
-                          )}
+                            </div>
+                            <SegmentBar
+                              segments={segs}
+                              totalSize={dl.total_size}
+                              downloadedBytes={dl.downloaded_bytes}
+                              completed={dl.status === "completed"}
+                              failed={isFailed}
+                              compact
+                            />
+                          </div>
 
-                          {(dl.status === "link_expired" ||
-                            dl.status === "failed" ||
-                            dl.status === "paused") && (
-                            <button
-                              type="button"
-                              onClick={() => setRefreshTarget(dl)}
-                              className="rounded-lg bg-slate-800 p-1.5 text-amber-300 hover:bg-slate-700"
-                              title={t.actions.refreshLink}
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                            </button>
-                          )}
+                          {/* Speed / ETA */}
+                          <div className="col-span-2 text-right font-mono text-[11px] tabular-nums">
+                            {dl.status === "downloading" && prog ? (
+                              <>
+                                <div className="font-semibold text-[var(--accent)]">
+                                  {formatBytes(prog.speed_bps)}/s
+                                </div>
+                                <div className="text-[10px] text-[var(--text-muted)]">
+                                  ETA {formatEta(prog.eta_secs)}
+                                </div>
+                              </>
+                            ) : dl.status === "completed" ? (
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                {formatTimestamp(dl.updated_at)}
+                              </div>
+                            ) : (
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                —
+                              </div>
+                            )}
+                          </div>
 
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void api.deleteDownload(dl.id, false)
-                            }
-                            className="rounded-lg bg-slate-800 p-1.5 text-rose-400 hover:bg-slate-700"
-                            title={t.actions.delete}
+                          {/* Row Actions */}
+                          <div
+                            className="col-span-2 flex items-center justify-end gap-0.5"
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
+                            {dl.status === "downloading" ? (
+                              <RowIconBtn
+                                onClick={() => void api.pauseDownload(dl.id)}
+                                title={t.actions.pause}
+                              >
+                                <Pause className="h-3.5 w-3.5" />
+                              </RowIconBtn>
+                            ) : dl.status === "completed" ? (
+                              <>
+                                {isZip && (
+                                  <RowIconBtn
+                                    onClick={() =>
+                                      void handleExtractZip(dl.final_path)
+                                    }
+                                    title="Extract ZIP safely"
+                                  >
+                                    <FileArchive className="h-3.5 w-3.5" />
+                                  </RowIconBtn>
+                                )}
+                                <RowIconBtn
+                                  onClick={() =>
+                                    void api.openFileInOs(dl.final_path)
+                                  }
+                                  title={t.actions.openFile}
+                                >
+                                  <ExternalLink className="h-3.5 w-3.5" />
+                                </RowIconBtn>
+                                <RowIconBtn
+                                  onClick={() =>
+                                    void api.revealInExplorer(dl.final_path)
+                                  }
+                                  title={t.actions.openFolder}
+                                >
+                                  <FolderOpen className="h-3.5 w-3.5" />
+                                </RowIconBtn>
+                              </>
+                            ) : (
+                              <RowIconBtn
+                                onClick={() => void api.resumeDownload(dl.id)}
+                                title={t.actions.resume}
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                              </RowIconBtn>
+                            )}
 
-                      <div className="mt-2.5">
-                        <SegmentBar
-                          segments={segs}
-                          totalSize={dl.total_size}
-                          downloadedBytes={dl.downloaded_bytes}
-                          completed={dl.status === "completed"}
-                        />
-                      </div>
+                            {(dl.status === "link_expired" ||
+                              dl.status === "failed" ||
+                              dl.status === "paused") && (
+                              <RowIconBtn
+                                onClick={() => setRefreshTarget(dl)}
+                                title={t.actions.refreshLink}
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                              </RowIconBtn>
+                            )}
 
-                      {dl.error_message && (
-                        <div className="mt-2 truncate text-[11px] text-rose-400">
-                          {dl.error_message}
+                            <RowIconBtn
+                              onClick={() => void handleCopyUrl(dl.final_url)}
+                              title="Copy source URL"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </RowIconBtn>
+
+                            <RowIconBtn
+                              danger
+                              onClick={() =>
+                                void api.deleteDownload(dl.id, false)
+                              }
+                              title={t.actions.delete}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </RowIconBtn>
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
+
+                        {dl.error_message && (
+                          <div className="mt-1.5 rounded border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2.5 py-1 font-mono text-[10px] text-[var(--danger)]">
+                            {dl.error_message}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
 
-          {/* Pro Bottom Transfer Inspector + Live Diagnostics Console */}
-          <section
-            className={`shrink-0 border-t px-4 py-3 ${
-              darkMode
-                ? "border-slate-800/90 bg-slate-900/80"
-                : "border-slate-200 bg-white"
-            }`}
-          >
+          {/* Collapsible Pro Bottom Inspector + Live Diagnostics Console */}
+          <section className="shrink-0 border-t border-[var(--border)] bg-[var(--bg-chrome)]">
             {(() => {
               const selProg = selected ? liveProgress[selected.id] : undefined;
               const selSegs = selected
                 ? (selProg?.segments ?? savedSegments[selected.id] ?? [])
                 : [];
-              const selSamples = selected ? (speedHistory[selected.id] ?? []) : [];
+              const selSamples = selected
+                ? (speedHistory[selected.id] ?? [])
+                : [];
               const startedMs = selected
                 ? new Date(selected.created_at).getTime()
                 : Number.NaN;
@@ -921,70 +1274,77 @@ export default function App() {
                   : 0;
 
               return (
-                <div className="space-y-2.5">
-                  {/* Inspector Header & Tabs */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
+                <div>
+                  {/* Inspector Tab Bar */}
+                  <div className="flex h-9 items-center justify-between gap-2 px-3">
+                    <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => setInspectorTab("telemetry")}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                          inspectorTab === "telemetry"
-                            ? "bg-cyan-500/20 text-cyan-300"
-                            : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                        }`}
+                        onClick={() => setInspectorOpen((o) => !o)}
+                        className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                        title={
+                          inspectorOpen ? "Collapse inspector" : "Expand inspector"
+                        }
                       >
-                        Overview &amp; Telemetry
+                        {inspectorOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        )}
                       </button>
+                      {(
+                        [
+                          ["telemetry", "Overview"],
+                          ["segments", `Segments (${selSegs.length})`],
+                          ["graph", "Speed Graph"],
+                        ] as const
+                      ).map(([key, label]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => {
+                            setInspectorTab(key);
+                            setInspectorOpen(true);
+                          }}
+                          className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                            inspectorTab === key && inspectorOpen
+                              ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] ring-1 ring-[var(--border)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
                       <button
                         type="button"
-                        onClick={() => setInspectorTab("segments")}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                          inspectorTab === "segments"
-                            ? "bg-cyan-500/20 text-cyan-300"
-                            : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                        }`}
-                      >
-                        Segments ({selSegs.length})
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab("graph")}
-                        className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                          inspectorTab === "graph"
-                            ? "bg-cyan-500/20 text-cyan-300"
-                            : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                        }`}
-                      >
-                        Speed Graph
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setInspectorTab("logs")}
-                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition ${
-                          inspectorTab === "logs"
-                            ? "bg-cyan-500/20 text-cyan-300"
-                            : "text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                        onClick={() => {
+                          setInspectorTab("logs");
+                          setInspectorOpen(true);
+                        }}
+                        className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                          inspectorTab === "logs" && inspectorOpen
+                            ? "bg-[var(--bg-surface)] font-semibold text-[var(--text-primary)] ring-1 ring-[var(--border)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
                         }`}
                       >
                         <Terminal className="h-3 w-3" />
                         Logs ({logs.length})
                         {errorLogCount > 0 && (
-                          <span className="rounded-full bg-rose-500/25 px-1.5 text-[10px] font-bold text-rose-300">
+                          <span className="tabular-nums rounded bg-[var(--danger-soft)] px-1 text-[10px] font-semibold text-[var(--danger)]">
                             {errorLogCount} ERR
                           </span>
                         )}
                       </button>
                     </div>
 
-                    <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                      {inspectorTab === "logs" ? (
-                        <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      {inspectorTab === "logs" && inspectorOpen ? (
+                        <>
                           <button
                             type="button"
                             onClick={() => void handleCopyDiagnosticReport()}
-                            className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 text-[10px] font-semibold text-cyan-300 hover:bg-cyan-500/25"
-                            title="Copy full Markdown Diagnostic Report + recent logs to clipboard"
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                            title="Copy Markdown Diagnostic Report + recent logs"
                           >
                             <ClipboardCopy className="h-3 w-3" />
                             Copy Report
@@ -992,8 +1352,10 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => void api.openLogFolder()}
-                            className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300 hover:bg-slate-700"
-                            title={engineInfo?.log_file_path ?? "Open persistent log folder"}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                            title={
+                              engineInfo?.log_file_path ?? "Open log folder"
+                            }
                           >
                             <FolderOpen className="h-3 w-3" />
                             Log Folder
@@ -1004,20 +1366,20 @@ export default function App() {
                               void api.clearLogs();
                               setLogs([]);
                             }}
-                            className="rounded-lg border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                            className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                           >
                             Clear
                           </button>
-                        </div>
+                        </>
                       ) : selected ? (
                         <>
-                          <span className="rounded-md bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                          <span className="rounded border border-[var(--border)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
                             {selected.supports_range
                               ? t.inspector.multiSegment
                               : t.inspector.singleStream}
                           </span>
                           {selected.content_type && (
-                            <span className="hidden truncate font-mono text-[10px] text-slate-400 sm:inline">
+                            <span className="hidden truncate font-mono text-[10px] sm:inline">
                               {selected.content_type}
                             </span>
                           )}
@@ -1026,266 +1388,291 @@ export default function App() {
                     </div>
                   </div>
 
-                  {inspectorTab === "logs" ? (
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-1">
-                          {(["ALL", "ERROR", "WARN", "INFO", "DEBUG"] as const).map(
-                            (lvl) => (
-                              <button
-                                key={lvl}
-                                type="button"
-                                onClick={() => setLogLevelFilter(lvl)}
-                                className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
-                                  logLevelFilter === lvl
-                                    ? lvl === "ERROR"
-                                      ? "bg-rose-500/25 text-rose-300"
-                                      : lvl === "WARN"
-                                        ? "bg-amber-500/25 text-amber-300"
-                                        : "bg-cyan-500/25 text-cyan-300"
-                                    : "bg-slate-950 text-slate-400 hover:text-slate-200"
-                                }`}
-                              >
-                                {lvl}
-                              </button>
-                            )
-                          )}
-                        </div>
-                        <input
-                          type="text"
-                          value={logSearch}
-                          onChange={(e) => setLogSearch(e.target.value)}
-                          placeholder="Filter logs (ytdlp, error, url...)"
-                          className="w-56 rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-[11px] text-slate-200 outline-none focus:border-cyan-500"
-                        />
-                      </div>
-
-                      <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950 p-2 font-mono text-[11px]">
-                        {filteredLogs.length === 0 ? (
-                          <div className="py-4 text-center font-sans text-xs text-slate-500">
-                            No log entries match this filter.
-                          </div>
-                        ) : (
-                          [...filteredLogs].reverse().map((entry) => (
-                            <div
-                              key={entry.id}
-                              className="border-b border-slate-900/90 py-1 last:border-b-0"
-                            >
-                              <div className="flex items-start gap-2">
-                                <span className="shrink-0 text-[10px] text-slate-500">
-                                  {entry.timestamp.slice(11, 19)}
-                                </span>
-                                <span
-                                  className={`shrink-0 rounded px-1 text-[10px] font-bold ${
-                                    entry.level === "ERROR"
-                                      ? "bg-rose-500/20 text-rose-300"
-                                      : entry.level === "WARN"
-                                        ? "bg-amber-500/20 text-amber-300"
-                                        : entry.level === "DEBUG"
-                                          ? "bg-slate-800 text-slate-400"
-                                          : "bg-cyan-500/15 text-cyan-300"
+                  {/* Inspector Drawer Body */}
+                  {inspectorOpen && (
+                    <div className="border-t border-[var(--border)] px-4 py-2.5">
+                      {inspectorTab === "logs" ? (
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1">
+                              {(
+                                ["ALL", "ERROR", "WARN", "INFO", "DEBUG"] as const
+                              ).map((lvl) => (
+                                <button
+                                  key={lvl}
+                                  type="button"
+                                  onClick={() => setLogLevelFilter(lvl)}
+                                  className={`rounded px-2 py-0.5 text-[10px] font-semibold ${
+                                    logLevelFilter === lvl
+                                      ? "bg-[var(--btn-primary-bg)] text-[var(--btn-primary-fg)]"
+                                      : "border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                                   }`}
                                 >
-                                  {entry.level}
-                                </span>
-                                <span className="shrink-0 text-[10px] text-slate-400">
-                                  [{entry.component}]
-                                </span>
-                                <span className="min-w-0 break-all text-slate-200">
-                                  {entry.message}
-                                </span>
+                                  {lvl}
+                                </button>
+                              ))}
+                            </div>
+                            <input
+                              type="text"
+                              value={logSearch}
+                              onChange={(e) => setLogSearch(e.target.value)}
+                              placeholder="Filter logs (ytdlp, error, url...)"
+                              className="w-56 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                            />
+                          </div>
+
+                          <div className="max-h-36 overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px]">
+                            {filteredLogs.length === 0 ? (
+                              <div className="py-4 text-center font-sans text-xs text-[var(--text-muted)]">
+                                No log entries match this filter.
                               </div>
-                              {entry.details && (
-                                <pre className="mt-0.5 ml-16 whitespace-pre-wrap break-all text-[10px] text-rose-300/90">
-                                  {entry.details}
-                                </pre>
+                            ) : (
+                              [...filteredLogs].reverse().map((entry) => (
+                                <div
+                                  key={entry.id}
+                                  className="border-b border-[var(--border)] py-1 last:border-b-0"
+                                >
+                                  <div className="flex items-start gap-2">
+                                    <span className="tabular-nums shrink-0 text-[10px] text-[var(--text-muted)]">
+                                      {entry.timestamp.slice(11, 19)}
+                                    </span>
+                                    <span
+                                      className="shrink-0 rounded px-1 text-[10px] font-semibold"
+                                      style={{
+                                        backgroundColor:
+                                          entry.level === "ERROR"
+                                            ? "var(--danger-soft)"
+                                            : entry.level === "WARN"
+                                              ? "var(--warn-soft)"
+                                              : entry.level === "DEBUG"
+                                                ? "var(--bg-subtle)"
+                                                : "var(--accent-soft)",
+                                        color:
+                                          entry.level === "ERROR"
+                                            ? "var(--danger)"
+                                            : entry.level === "WARN"
+                                              ? "var(--warn)"
+                                              : entry.level === "DEBUG"
+                                                ? "var(--text-muted)"
+                                                : "var(--accent)",
+                                      }}
+                                    >
+                                      {entry.level}
+                                    </span>
+                                    <span className="shrink-0 text-[10px] text-[var(--text-muted)]">
+                                      [{entry.component}]
+                                    </span>
+                                    <span className="min-w-0 break-all text-[var(--text-primary)]">
+                                      {entry.message}
+                                    </span>
+                                  </div>
+                                  {entry.details && (
+                                    <pre className="mt-0.5 ml-16 whitespace-pre-wrap break-all text-[10px] text-[var(--danger)]">
+                                      {entry.details}
+                                    </pre>
+                                  )}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        </div>
+                      ) : !selected ? (
+                        <div className="py-2 text-center text-xs text-[var(--text-muted)]">
+                          {t.inspector.noSelection}
+                        </div>
+                      ) : (
+                        <>
+                          {inspectorTab === "telemetry" && (
+                            <div className="space-y-2.5">
+                              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+                                <MetricBox
+                                  label="Current"
+                                  value={`${formatBytes(currentSpeed)}/s`}
+                                  accent="var(--accent)"
+                                />
+                                <MetricBox
+                                  label="Average"
+                                  value={`${formatBytes(avgSpeed)}/s`}
+                                  accent="var(--success)"
+                                />
+                                <MetricBox
+                                  label="Peak"
+                                  value={`${formatBytes(peakSpeed)}/s`}
+                                />
+                                <MetricBox
+                                  label="ETA"
+                                  value={
+                                    selected.status === "completed"
+                                      ? "Done"
+                                      : formatEta(selProg?.eta_secs)
+                                  }
+                                />
+                                <MetricBox
+                                  label="Connections"
+                                  value={`${activeConns} / ${selected.max_connections}`}
+                                />
+                                <MetricBox
+                                  label="Elapsed"
+                                  value={formatDuration(elapsedSecs)}
+                                />
+                                <MetricBox
+                                  label="Started"
+                                  value={formatTimestamp(selected.created_at)}
+                                />
+                                <MetricBox
+                                  label={
+                                    selected.status === "completed"
+                                      ? "Finished"
+                                      : "Updated"
+                                  }
+                                  value={formatTimestamp(selected.updated_at)}
+                                />
+                              </div>
+
+                              <SegmentBar
+                                segments={selSegs}
+                                totalSize={selected.total_size}
+                                downloadedBytes={selected.downloaded_bytes}
+                                completed={selected.status === "completed"}
+                                failed={
+                                  selected.status === "failed" ||
+                                  selected.status === "link_expired"
+                                }
+                              />
+
+                              <div className="grid grid-cols-1 gap-1.5 text-[11px] text-[var(--text-muted)] sm:grid-cols-2 lg:grid-cols-3">
+                                <div className="truncate">
+                                  <span>{t.inspector.sourceUrl}: </span>
+                                  <span className="font-mono text-[var(--text-secondary)]">
+                                    {selected.final_url}
+                                  </span>
+                                </div>
+                                <div className="truncate">
+                                  <span>{t.inspector.destination}: </span>
+                                  <span className="font-mono text-[var(--text-secondary)]">
+                                    {selected.final_path}
+                                  </span>
+                                </div>
+                                <div className="truncate">
+                                  <span>ETag / Hash: </span>
+                                  <span className="font-mono text-[var(--text-secondary)]">
+                                    {selected.verified_checksum ??
+                                      selected.etag ??
+                                      "—"}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          {inspectorTab === "segments" && (
+                            <div className="max-h-36 overflow-y-auto rounded-md border border-[var(--border)] bg-[var(--bg-surface)]">
+                              {selSegs.length === 0 ? (
+                                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                                  Single-stream or sidecar-managed transfer (no split byte ranges).
+                                </div>
+                              ) : (
+                                <table className="tabular-nums w-full text-left font-mono text-[11px]">
+                                  <thead className="sticky top-0 border-b border-[var(--border)] bg-[var(--bg-chrome)] font-sans text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                                    <tr>
+                                      <th className="px-2.5 py-1.5">#</th>
+                                      <th className="px-2.5 py-1.5">
+                                        Byte Range
+                                      </th>
+                                      <th className="px-2.5 py-1.5">
+                                        Downloaded
+                                      </th>
+                                      <th className="px-2.5 py-1.5">Size</th>
+                                      <th className="px-2.5 py-1.5">Progress</th>
+                                      <th className="px-2.5 py-1.5">Status</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-[var(--border)] text-[var(--text-primary)]">
+                                    {selSegs.map((seg) => {
+                                      const segLen = Math.max(
+                                        1,
+                                        seg.end - seg.start + 1
+                                      );
+                                      const segPct = Math.min(
+                                        100,
+                                        Math.round(
+                                          (seg.downloaded / segLen) * 100
+                                        )
+                                      );
+                                      return (
+                                        <tr key={seg.id}>
+                                          <td className="px-2.5 py-1 text-[var(--text-muted)]">
+                                            #{seg.id}
+                                          </td>
+                                          <td className="px-2.5 py-1">
+                                            {formatBytes(seg.start)} –{" "}
+                                            {formatBytes(seg.end)}
+                                          </td>
+                                          <td className="px-2.5 py-1 font-medium text-[var(--accent)]">
+                                            {formatBytes(seg.downloaded)}
+                                          </td>
+                                          <td className="px-2.5 py-1 text-[var(--text-secondary)]">
+                                            {formatBytes(segLen)}
+                                          </td>
+                                          <td className="px-2.5 py-1">
+                                            {segPct}%
+                                          </td>
+                                          <td className="px-2.5 py-1 font-sans">
+                                            <span
+                                              className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                              style={{
+                                                backgroundColor:
+                                                  seg.status === "completed"
+                                                    ? "var(--success-soft)"
+                                                    : seg.status === "active"
+                                                      ? "var(--accent-soft)"
+                                                      : "var(--bg-subtle)",
+                                                color:
+                                                  seg.status === "completed"
+                                                    ? "var(--success)"
+                                                    : seg.status === "active"
+                                                      ? "var(--accent)"
+                                                      : "var(--text-muted)",
+                                              }}
+                                            >
+                                              {seg.status}
+                                            </span>
+                                          </td>
+                                        </tr>
+                                      );
+                                    })}
+                                  </tbody>
+                                </table>
                               )}
                             </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
-                  ) : !selected ? (
-                    <div className="py-2 text-center text-xs text-slate-500">
-                      {t.inspector.noSelection}
-                    </div>
-                  ) : (
-                    <>
-                      {inspectorTab === "telemetry" && (
-                        <div className="space-y-2.5">
-                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
-                            <MetricBox
-                              label="Current"
-                              value={`${formatBytes(currentSpeed)}/s`}
-                              accent="text-cyan-300"
-                            />
-                            <MetricBox
-                              label="Average"
-                              value={`${formatBytes(avgSpeed)}/s`}
-                              accent="text-emerald-300"
-                            />
-                            <MetricBox
-                              label="Peak"
-                              value={`${formatBytes(peakSpeed)}/s`}
-                              accent="text-sky-300"
-                            />
-                            <MetricBox
-                              label="ETA"
-                              value={
-                                selected.status === "completed"
-                                  ? "Done"
-                                  : formatEta(selProg?.eta_secs)
-                              }
-                            />
-                            <MetricBox
-                              label="Connections"
-                              value={`${activeConns} / ${selected.max_connections}`}
-                            />
-                            <MetricBox
-                              label="Elapsed"
-                              value={formatDuration(elapsedSecs)}
-                            />
-                            <MetricBox
-                              label="Started"
-                              value={formatTimestamp(selected.created_at)}
-                            />
-                            <MetricBox
-                              label={
-                                selected.status === "completed"
-                                  ? "Finished"
-                                  : "Updated"
-                              }
-                              value={formatTimestamp(selected.updated_at)}
-                            />
-                          </div>
-
-                          <SegmentBar
-                            segments={selSegs}
-                            totalSize={selected.total_size}
-                            downloadedBytes={selected.downloaded_bytes}
-                            completed={selected.status === "completed"}
-                          />
-
-                          <div className="grid grid-cols-1 gap-1 text-[11px] text-slate-400 sm:grid-cols-2 lg:grid-cols-3">
-                            <div className="truncate">
-                              <span className="text-slate-500">
-                                {t.inspector.sourceUrl}:{" "}
-                              </span>
-                              <span className="font-mono text-slate-300">
-                                {selected.final_url}
-                              </span>
-                            </div>
-                            <div className="truncate">
-                              <span className="text-slate-500">
-                                {t.inspector.destination}:{" "}
-                              </span>
-                              <span className="font-mono text-slate-300">
-                                {selected.final_path}
-                              </span>
-                            </div>
-                            <div className="truncate">
-                              <span className="text-slate-500">ETag / Hash: </span>
-                              <span className="font-mono text-slate-300">
-                                {selected.verified_checksum ??
-                                  selected.etag ??
-                                  "—"}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      )}
-
-                      {inspectorTab === "segments" && (
-                        <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950">
-                          {selSegs.length === 0 ? (
-                            <div className="py-4 text-center text-xs text-slate-500">
-                              Single-stream or sidecar-managed transfer (no split ranges).
-                            </div>
-                          ) : (
-                            <table className="w-full text-left font-mono text-[11px]">
-                              <thead className="sticky top-0 bg-slate-900 font-sans text-[10px] text-slate-400">
-                                <tr>
-                                  <th className="px-2.5 py-1.5">#</th>
-                                  <th className="px-2.5 py-1.5">Byte Range</th>
-                                  <th className="px-2.5 py-1.5">Downloaded</th>
-                                  <th className="px-2.5 py-1.5">Size</th>
-                                  <th className="px-2.5 py-1.5">Progress</th>
-                                  <th className="px-2.5 py-1.5">Status</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-800/60 text-slate-300">
-                                {selSegs.map((seg) => {
-                                  const segLen = Math.max(
-                                    1,
-                                    seg.end - seg.start + 1
-                                  );
-                                  const segPct = Math.min(
-                                    100,
-                                    Math.round((seg.downloaded / segLen) * 100)
-                                  );
-                                  return (
-                                    <tr key={seg.id}>
-                                      <td className="px-2.5 py-1 text-slate-400">
-                                        #{seg.id}
-                                      </td>
-                                      <td className="px-2.5 py-1">
-                                        {formatBytes(seg.start)} –{" "}
-                                        {formatBytes(seg.end)}
-                                      </td>
-                                      <td className="px-2.5 py-1 text-cyan-300">
-                                        {formatBytes(seg.downloaded)}
-                                      </td>
-                                      <td className="px-2.5 py-1">
-                                        {formatBytes(segLen)}
-                                      </td>
-                                      <td className="px-2.5 py-1">{segPct}%</td>
-                                      <td className="px-2.5 py-1 font-sans">
-                                        <span
-                                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
-                                            seg.status === "completed"
-                                              ? "bg-emerald-500/15 text-emerald-300"
-                                              : seg.status === "active"
-                                                ? "bg-cyan-500/15 text-cyan-300"
-                                                : "bg-slate-800 text-slate-400"
-                                          }`}
-                                        >
-                                          {seg.status}
-                                        </span>
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
                           )}
-                        </div>
-                      )}
 
-                      {inspectorTab === "graph" && (
-                        <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-3">
-                          <div className="md:col-span-2">
-                            <SpeedSparkline samples={selSamples} />
-                          </div>
-                          <div className="grid grid-cols-3 gap-2 md:grid-cols-1">
-                            <MetricBox
-                              label="Current Speed"
-                              value={`${formatBytes(currentSpeed)}/s`}
-                              accent="text-cyan-300"
-                            />
-                            <MetricBox
-                              label="Average Speed"
-                              value={`${formatBytes(avgSpeed)}/s`}
-                              accent="text-emerald-300"
-                            />
-                            <MetricBox
-                              label="Peak Speed"
-                              value={`${formatBytes(peakSpeed)}/s`}
-                              accent="text-sky-300"
-                            />
-                          </div>
-                        </div>
+                          {inspectorTab === "graph" && (
+                            <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-3">
+                              <div className="md:col-span-2">
+                                <SpeedSparkline samples={selSamples} />
+                              </div>
+                              <div className="grid grid-cols-3 gap-2 md:grid-cols-1">
+                                <MetricBox
+                                  label="Current Speed"
+                                  value={`${formatBytes(currentSpeed)}/s`}
+                                  accent="var(--accent)"
+                                />
+                                <MetricBox
+                                  label="Average Speed"
+                                  value={`${formatBytes(avgSpeed)}/s`}
+                                  accent="var(--success)"
+                                />
+                                <MetricBox
+                                  label="Peak Speed"
+                                  value={`${formatBytes(peakSpeed)}/s`}
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </>
                       )}
-                    </>
+                    </div>
                   )}
                 </div>
               );
@@ -1339,14 +1726,39 @@ export default function App() {
   );
 }
 
+const RowIconBtn: React.FC<{
+  onClick: () => void;
+  title: string;
+  danger?: boolean;
+  children: React.ReactNode;
+}> = ({ onClick, title, danger, children }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    title={title}
+    className={`rounded-md p-1.5 transition-colors ${
+      danger
+        ? "text-[var(--text-muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)]"
+        : "text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+    }`}
+  >
+    {children}
+  </button>
+);
+
 const MetricBox: React.FC<{
   label: string;
   value: string;
   accent?: string;
-}> = ({ label, value, accent = "text-slate-200" }) => (
-  <div className="rounded-xl border border-slate-800/80 bg-slate-950/70 px-2.5 py-1.5">
-    <div className="text-[10px] text-slate-500">{label}</div>
-    <div className={`truncate font-mono text-xs font-semibold ${accent}`}>
+}> = ({ label, value, accent }) => (
+  <div className="rounded-md border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 py-1.5">
+    <div className="text-[10px] font-medium text-[var(--text-muted)]">
+      {label}
+    </div>
+    <div
+      className="tabular-nums truncate font-mono text-xs font-semibold"
+      style={{ color: accent ?? "var(--text-primary)" }}
+    >
       {value}
     </div>
   </div>
@@ -1356,20 +1768,61 @@ const StatusBadge: React.FC<{
   status: DownloadRecord["status"];
   label: string;
 }> = ({ status, label }) => {
-  const styles: Record<DownloadRecord["status"], string> = {
-    queued: "bg-slate-700/60 text-slate-300",
-    probing: "bg-indigo-500/20 text-indigo-300",
-    downloading: "bg-cyan-500/20 text-cyan-300",
-    verifying: "bg-violet-500/20 text-violet-300",
-    paused: "bg-amber-500/20 text-amber-300",
-    completed: "bg-emerald-500/20 text-emerald-300",
-    failed: "bg-rose-500/20 text-rose-300",
-    link_expired: "bg-orange-500/20 text-orange-300",
+  const colorMap: Record<
+    DownloadRecord["status"],
+    { bg: string; fg: string; dot: string }
+  > = {
+    queued: {
+      bg: "var(--bg-subtle)",
+      fg: "var(--text-secondary)",
+      dot: "var(--text-muted)",
+    },
+    probing: {
+      bg: "var(--accent-soft)",
+      fg: "var(--accent)",
+      dot: "var(--accent)",
+    },
+    downloading: {
+      bg: "var(--accent-soft)",
+      fg: "var(--accent)",
+      dot: "var(--accent)",
+    },
+    verifying: {
+      bg: "var(--accent-soft)",
+      fg: "var(--accent)",
+      dot: "var(--accent)",
+    },
+    paused: {
+      bg: "var(--warn-soft)",
+      fg: "var(--warn)",
+      dot: "var(--warn)",
+    },
+    completed: {
+      bg: "var(--success-soft)",
+      fg: "var(--success)",
+      dot: "var(--success)",
+    },
+    failed: {
+      bg: "var(--danger-soft)",
+      fg: "var(--danger)",
+      dot: "var(--danger)",
+    },
+    link_expired: {
+      bg: "var(--warn-soft)",
+      fg: "var(--warn)",
+      dot: "var(--warn)",
+    },
   };
+  const c = colorMap[status];
   return (
     <span
-      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold ${styles[status]}`}
+      className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+      style={{ backgroundColor: c.bg, color: c.fg }}
     >
+      <span
+        className="h-1.5 w-1.5 rounded-full"
+        style={{ backgroundColor: c.dot }}
+      />
       {label}
     </span>
   );

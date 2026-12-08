@@ -211,7 +211,7 @@ chrome.webRequest.onBeforeRequest.addListener(
       });
       chrome.action.setBadgeBackgroundColor({
         tabId: details.tabId,
-        color: "#06b6d4",
+        color: "#2563eb",
       });
     }
   },

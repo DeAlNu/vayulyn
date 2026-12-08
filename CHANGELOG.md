@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-08
+
+### Redesigned (Calm White-Dominant Precision Utility UI/UX — Zero AI-Slop Aesthetics)
+- **Calm Paper-White Design Token System (`index.css`):** Replaced the neon-cyan dark-navy SaaS styling with a restrained, native-utility palette defaulting to crisp Light Mode (`#FFFFFF` canvas, `#F8F9FA` chrome, `1px` `#E4E6EA` hairlines, `#18181B` ink primary actions, single `#2563EB` steel-blue active transfer accent, zero glowing gradients) alongside a cohesive Neutral Graphite Dark Mode (`#121315`) persisted in `localStorage`.
+- **High-Density Native Table View & Toolbar (`App.tsx`):** Replaced floating rounded cards with a crisp hairline-divided transfer table with sticky column headers, file-type icons, `tabular-nums` alignment on all speeds/sizes/ETAs, live sidebar category counters, sorting (*Newest / Name / Size / Progress*), bulk queue controls (*Resume All / Pause All / Clear Done*), 1-click Copy URL, and global keyboard shortcuts (`Ctrl+N`, `Ctrl+K`, `Ctrl+V`, `Esc`).
+- **Collapsible Bottom Inspector Drawer:** Added expand/collapse toggle across **Overview**, **Segments**, **Speed Graph** (hairline gridlines), and **Logs** tabs so users can maximize transfer list space or inspect telemetry on demand.
+- **Unified Calm White Browser Extension (`apps/browser-extension/`):** Aligned `popup.css`, `content.css` floating video button, and badge colors to the exact same paper-white + charcoal ink visual language.
+
 ## [0.7.2] - 2026-12-07
 
 ### Added & Fixed (Resilient Format Fallback, 1-Click FFmpeg Auto-Install & Persistent Diagnostics Console)

@@ -2,7 +2,7 @@
 
 [package]
 name = "vayulyn-desktop"
-version = "0.7.2"
+version = "0.8.0"
 description = "Vayulyn — Next-generation, memory-safe, cross-platform download manager"
 authors = ["DeAlNu <129713355+DeAlNu@users.noreply.github.com>"]
 license = "MIT"

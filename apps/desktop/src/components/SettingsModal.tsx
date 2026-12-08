@@ -2,12 +2,12 @@ import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
   Clock,
+  Download,
   Loader2,
   Power,
   RotateCcw,
   Settings,
   Sliders,
-  Sparkles,
   X,
 } from "lucide-react";
 import { api } from "../api";
@@ -130,12 +130,27 @@ export const SettingsModal: React.FC<Props> = ({
     await onSaveSettings(
       {
         global_speed_limit_bps: bps,
-        max_concurrent_downloads: Math.max(1, Math.min(16, Number(maxConcurrent) || 3)),
-        default_max_connections: Math.max(1, Math.min(32, Number(defaultConns) || 8)),
+        max_concurrent_downloads: Math.max(
+          1,
+          Math.min(16, Number(maxConcurrent) || 3)
+        ),
+        default_max_connections: Math.max(
+          1,
+          Math.min(32, Number(defaultConns) || 8)
+        ),
         min_split_kib: Math.max(64, Math.min(16384, Number(minSplitKib) || 512)),
-        max_retries_per_segment: Math.max(0, Math.min(30, Number(maxRetries) || 6)),
-        connect_timeout_secs: Math.max(5, Math.min(120, Number(connectTimeout) || 20)),
-        read_timeout_secs: Math.max(5, Math.min(300, Number(readTimeout) || 30)),
+        max_retries_per_segment: Math.max(
+          0,
+          Math.min(30, Number(maxRetries) || 6)
+        ),
+        connect_timeout_secs: Math.max(
+          5,
+          Math.min(120, Number(connectTimeout) || 20)
+        ),
+        read_timeout_secs: Math.max(
+          5,
+          Math.min(300, Number(readTimeout) || 30)
+        ),
         auto_sort: autoSort,
         auto_extract_zip: autoExtractZip,
         shutdown_on_complete: shutdownOnComplete,
@@ -146,13 +161,19 @@ export const SettingsModal: React.FC<Props> = ({
     onClose();
   };
 
+  const inputClass =
+    "w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)] tabular-nums";
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: "var(--backdrop)" }}
+    >
+      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl">
+        <div className="flex items-center justify-between border-b border-[var(--border)] bg-[var(--bg-chrome)] px-5 py-3.5">
           <div className="flex items-center gap-2">
-            <Settings className="h-4 w-4 text-cyan-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <Settings className="h-4 w-4 text-[var(--text-secondary)]" />
+            <h2 className="text-sm font-semibold text-[var(--text-primary)]">
               {t.modal.settingsTitle}
             </h2>
           </div>
@@ -161,16 +182,16 @@ export const SettingsModal: React.FC<Props> = ({
               type="button"
               disabled={resetting}
               onClick={() => void handleReset()}
-              className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
               title="Restore Vayulyn benchmarked optimal defaults"
             >
               <RotateCcw className="h-3 w-3" />
-              {resetting ? "Resetting..." : "Optimal Defaults"}
+              {resetting ? "Resetting..." : "Restore Optimal Defaults"}
             </button>
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1 text-slate-400 hover:bg-slate-800"
+              className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
             >
               <X className="h-4 w-4" />
             </button>
@@ -179,20 +200,20 @@ export const SettingsModal: React.FC<Props> = ({
 
         <form onSubmit={handleSave} className="space-y-4 overflow-y-auto p-5">
           {/* Core Engine Tuning */}
-          <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5">
-            <div className="flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
-                <Sliders className="h-3.5 w-3.5" />
-                Engine Performance &amp; Reliability Tuning
+          <div className="space-y-3 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-primary)]">
+                <Sliders className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+                Engine Performance &amp; Reliability
               </span>
-              <span className="text-[10px] text-slate-500">
-                Default optimal: 3 queue · 8 conns · 512 KiB split · 6 retries
+              <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                Optimal: 3 queue · 8 conns · 512 KiB · 6 retries
               </span>
             </div>
 
             <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                   Max Concurrent Files
                 </label>
                 <input
@@ -201,13 +222,13 @@ export const SettingsModal: React.FC<Props> = ({
                   max={16}
                   value={maxConcurrent}
                   onChange={(e) => setMaxConcurrent(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  className={inputClass}
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                  Default Connections / File
+                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                  Connections / File
                 </label>
                 <input
                   type="number"
@@ -215,12 +236,12 @@ export const SettingsModal: React.FC<Props> = ({
                   max={32}
                   value={defaultConns}
                   onChange={(e) => setDefaultConns(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  className={inputClass}
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                   Min Split Size (KiB)
                 </label>
                 <input
@@ -230,12 +251,12 @@ export const SettingsModal: React.FC<Props> = ({
                   step={64}
                   value={minSplitKib}
                   onChange={(e) => setMinSplitKib(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  className={inputClass}
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
                   Max Retries / Segment
                 </label>
                 <input
@@ -244,13 +265,13 @@ export const SettingsModal: React.FC<Props> = ({
                   max={30}
                   value={maxRetries}
                   onChange={(e) => setMaxRetries(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  className={inputClass}
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                  Connect Timeout (sec)
+                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                  Connect Timeout (s)
                 </label>
                 <input
                   type="number"
@@ -258,13 +279,13 @@ export const SettingsModal: React.FC<Props> = ({
                   max={120}
                   value={connectTimeout}
                   onChange={(e) => setConnectTimeout(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  className={inputClass}
                 />
               </div>
 
               <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-300">
-                  Read Timeout (sec)
+                <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">
+                  Read Timeout (s)
                 </label>
                 <input
                   type="number"
@@ -272,7 +293,7 @@ export const SettingsModal: React.FC<Props> = ({
                   max={300}
                   value={readTimeout}
                   onChange={(e) => setReadTimeout(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-cyan-500"
+                  className={inputClass}
                 />
               </div>
             </div>
@@ -280,7 +301,7 @@ export const SettingsModal: React.FC<Props> = ({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
+              <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
                 {t.modal.globalSpeedLabel}
               </label>
               <input
@@ -288,61 +309,62 @@ export const SettingsModal: React.FC<Props> = ({
                 min={0}
                 value={speedKib}
                 onChange={(e) => setSpeedKib(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                className={inputClass}
               />
             </div>
 
             <div>
-              <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-300">
-                <Clock className="h-3.5 w-3.5 text-cyan-400" />
+              <label className="mb-1 flex items-center gap-1.5 text-xs font-medium text-[var(--text-secondary)]">
+                <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                 Queue Scheduler (Start at HH:MM)
               </label>
               <input
                 type="time"
                 value={scheduledTime}
                 onChange={(e) => setScheduledTime(e.target.value)}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-cyan-500"
+                className={inputClass}
               />
             </div>
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-300">
-              Custom Proxy URL (optional: <code>http://</code> or <code>socks5://</code>, applied on restart)
+            <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
+              Custom Proxy URL (optional: <code>http://</code> or{" "}
+              <code>socks5://</code>, applied on restart)
             </label>
             <input
               type="text"
               value={proxyUrl}
               onChange={(e) => setProxyUrl(e.target.value)}
               placeholder="socks5://127.0.0.1:1080"
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-500"
+              className={`${inputClass} font-mono`}
             />
           </div>
 
-          <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs">
-            <div className="font-semibold text-slate-300">
-              Post-Download Automation (Beyond IDM)
+          <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3.5 text-xs">
+            <div className="font-semibold text-[var(--text-primary)]">
+              Post-Download Automation
             </div>
-            <label className="flex items-center justify-between text-slate-300">
+            <label className="flex cursor-pointer items-center justify-between text-[var(--text-secondary)]">
               <span>Auto-Sort completed files into Category folders</span>
               <input
                 type="checkbox"
                 checked={autoSort}
                 onChange={(e) => setAutoSort(e.target.checked)}
-                className="accent-cyan-400"
+                className="accent-[var(--accent)]"
               />
             </label>
-            <label className="flex items-center justify-between text-slate-300">
+            <label className="flex cursor-pointer items-center justify-between text-[var(--text-secondary)]">
               <span>Auto-Extract completed .zip archives (Zip-Slip safe)</span>
               <input
                 type="checkbox"
                 checked={autoExtractZip}
                 onChange={(e) => setAutoExtractZip(e.target.checked)}
-                className="accent-cyan-400"
+                className="accent-[var(--accent)]"
               />
             </label>
-            <label className="flex items-center justify-between text-amber-300">
-              <span className="inline-flex items-center gap-1.5">
+            <label className="flex cursor-pointer items-center justify-between text-[var(--warn)]">
+              <span className="inline-flex items-center gap-1.5 font-medium">
                 <Power className="h-3.5 w-3.5" />
                 Auto-Shutdown PC when entire queue finishes
               </span>
@@ -350,41 +372,45 @@ export const SettingsModal: React.FC<Props> = ({
                 type="checkbox"
                 checked={shutdownOnComplete}
                 onChange={(e) => setShutdownOnComplete(e.target.checked)}
-                className="accent-amber-400"
+                className="accent-[var(--warn)]"
               />
             </label>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs">
-            <div className="mb-2 font-semibold text-slate-300">
-              Media Power-Tools Status (Silent Background Execution — Zero CMD Popup)
+          <div className="rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3.5 text-xs">
+            <div className="mb-2 font-semibold text-[var(--text-primary)]">
+              Media Sidecars (Silent Background Execution)
             </div>
             <div className="flex items-center justify-between py-1">
-              <span className="text-slate-400">yt-dlp (1,000+ Video Sites)</span>
+              <span className="text-[var(--text-secondary)]">
+                yt-dlp (1,000+ Video Sites)
+              </span>
               {sidecars?.ytdlp_available ? (
-                <span className="inline-flex items-center gap-1 text-emerald-400">
+                <span className="inline-flex items-center gap-1 font-medium text-[var(--success)]">
                   <CheckCircle2 className="h-3.5 w-3.5" /> Ready
                 </span>
               ) : (
                 <button
                   type="button"
                   disabled={installing}
-                  onClick={handleInstallYtdlp}
-                  className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 px-2.5 py-1 font-medium text-cyan-300 hover:bg-cyan-500/30"
+                  onClick={() => void handleInstallYtdlp()}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                 >
                   {installing ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
-                    <Sparkles className="h-3 w-3" />
+                    <Download className="h-3 w-3" />
                   )}
                   {installing ? "Installing..." : "1-Click Install"}
                 </button>
               )}
             </div>
-            <div className="flex items-center justify-between py-1">
-              <span className="text-slate-400">FFmpeg (Lossless MP4 Muxing &amp; Clipping)</span>
+            <div className="flex items-center justify-between border-t border-[var(--border)] py-1.5 pt-2">
+              <span className="text-[var(--text-secondary)]">
+                FFmpeg (Lossless 1080p/4K MP4 Muxing &amp; Clipping)
+              </span>
               {sidecars?.ffmpeg_available ? (
-                <span className="inline-flex items-center gap-1 text-emerald-400">
+                <span className="inline-flex items-center gap-1 font-medium text-[var(--success)]">
                   <CheckCircle2 className="h-3.5 w-3.5" /> Ready
                 </span>
               ) : (
@@ -392,12 +418,12 @@ export const SettingsModal: React.FC<Props> = ({
                   type="button"
                   disabled={installingFfmpeg}
                   onClick={() => void handleInstallFfmpeg()}
-                  className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/20 px-2.5 py-1 font-medium text-cyan-300 hover:bg-cyan-500/30 disabled:opacity-50"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                 >
                   {installingFfmpeg ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
-                    <Sparkles className="h-3 w-3" />
+                    <Download className="h-3 w-3" />
                   )}
                   {installingFfmpeg ? "Installing FFmpeg..." : "1-Click Install"}
                 </button>
@@ -407,77 +433,69 @@ export const SettingsModal: React.FC<Props> = ({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
                 {t.modal.languageLabel}
               </label>
               <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onChangeLocale("en")}
-                  className={`rounded-xl border px-2 py-1.5 text-xs font-medium ${
-                    locale === "en"
-                      ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                      : "border-slate-700 bg-slate-950 text-slate-400"
-                  }`}
-                >
-                  EN
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onChangeLocale("id")}
-                  className={`rounded-xl border px-2 py-1.5 text-xs font-medium ${
-                    locale === "id"
-                      ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                      : "border-slate-700 bg-slate-950 text-slate-400"
-                  }`}
-                >
-                  ID
-                </button>
+                {(["en", "id"] as const).map((loc) => (
+                  <button
+                    key={loc}
+                    type="button"
+                    onClick={() => onChangeLocale(loc)}
+                    className={`rounded-md border px-2 py-1.5 text-xs font-medium ${
+                      locale === loc
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                        : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    }`}
+                  >
+                    {loc.toUpperCase()}
+                  </button>
+                ))}
               </div>
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              <label className="mb-1.5 block text-xs font-medium text-[var(--text-secondary)]">
                 {t.modal.themeLabel}
               </label>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   type="button"
-                  onClick={() => onToggleDark(true)}
-                  className={`rounded-xl border px-2 py-1.5 text-xs font-medium ${
-                    darkMode
-                      ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                      : "border-slate-700 bg-slate-950 text-slate-400"
-                  }`}
-                >
-                  {t.modal.dark}
-                </button>
-                <button
-                  type="button"
                   onClick={() => onToggleDark(false)}
-                  className={`rounded-xl border px-2 py-1.5 text-xs font-medium ${
+                  className={`rounded-md border px-2 py-1.5 text-xs font-medium ${
                     !darkMode
-                      ? "border-cyan-500 bg-cyan-500/15 text-cyan-300"
-                      : "border-slate-700 bg-slate-950 text-slate-400"
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                   }`}
                 >
                   {t.modal.light}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onToggleDark(true)}
+                  className={`rounded-md border px-2 py-1.5 text-xs font-medium ${
+                    darkMode
+                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]"
+                      : "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                  }`}
+                >
+                  {t.modal.dark}
                 </button>
               </div>
             </div>
           </div>
 
-          <div className="flex justify-end gap-2 pt-1">
+          <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-xl border border-slate-700 px-4 py-2 text-xs text-slate-300 hover:bg-slate-800"
+              className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
             >
               {t.actions.cancel}
             </button>
             <button
               type="submit"
-              className="rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+              className="rounded-md bg-[var(--btn-primary-bg)] px-4 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)]"
             >
               {t.actions.save}
             </button>
