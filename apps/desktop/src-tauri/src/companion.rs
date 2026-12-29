@@ -210,6 +210,41 @@ pub fn spawn_companion_bridge(
                     return;
                 }
 
+                if method == "POST" && path == "/api/v1/resume-all" {
+                    let mut resumed = 0usize;
+                    if let Ok(list) = eng.list_downloads() {
+                        for rec in list.into_iter().rev() {
+                            if !rec.id.starts_with("media-")
+                                && matches!(
+                                    rec.status,
+                                    vayulyn_core::DownloadStatus::Queued
+                                        | vayulyn_core::DownloadStatus::Paused
+                                )
+                                && eng.start_background(&rec.id).is_ok()
+                            {
+                                resumed += 1;
+                            }
+                        }
+                    }
+                    log.info(
+                        "companion",
+                        format!("Companion API resumed {resumed} queued/paused download(s)"),
+                    );
+                    if resumed > 0 {
+                        let _ = app.emit(
+                            "vayulyn://toast",
+                            format!("Resumed {resumed} download(s)."),
+                        );
+                    }
+                    let out = serde_json::json!({
+                        "ok": true,
+                        "resumed": resumed,
+                    })
+                    .to_string();
+                    write_json(&mut socket, 200, &out).await;
+                    return;
+                }
+
                 if method == "POST" && path == "/api/v1/session" {
                     match serde_json::from_str::<SessionSyncPayload>(body_str.trim()) {
                         Ok(payload) => {
