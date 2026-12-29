@@ -985,6 +985,82 @@ pub fn cancel_system_shutdown() -> Result<()> {
     Ok(())
 }
 
+/// Keeps the OS awake while active downloads run (100% safe Rust, zero `unsafe` blocks).
+///
+/// On Windows, spawns a single hidden helper process calling `SetThreadExecutionState`
+/// (`ES_CONTINUOUS | ES_SYSTEM_REQUIRED`) until dropped. Dropping this guard closes the
+/// pipe and terminates the helper, immediately releasing the wake-lock.
+pub struct WakeLockGuard {
+    #[cfg(windows)]
+    stdin: Option<std::process::ChildStdin>,
+    #[cfg(windows)]
+    child: std::process::Child,
+}
+
+impl WakeLockGuard {
+    /// Attempts to acquire a system wake-lock. Returns `None` if unavailable on this platform.
+    #[must_use]
+    pub fn acquire() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            use std::process::Stdio;
+            let script = r#"
+$code = '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
+$t = Add-Type -MemberDefinition $code -Name 'VayulynWake' -Namespace 'Win32' -PassThru
+$t::SetThreadExecutionState(0x80000001) | Out-Null
+[Console]::In.ReadLine() | Out-Null
+$t::SetThreadExecutionState(0x80000000) | Out-Null
+"#;
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            hide_console_window(&mut cmd);
+            let mut child = cmd.spawn().ok()?;
+            let stdin = child.stdin.take();
+            Some(Self { stdin, child })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
+
+impl Drop for WakeLockGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            drop(self.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Fast internet connectivity probe used by the auto-reconnect download watcher.
+///
+/// Tries direct TCP connects to well-known public endpoints first (zero HTTP overhead),
+/// then falls back to an HTTP HEAD check through the configured `client` (so users behind
+/// HTTP/SOCKS5 proxies are detected accurately).
+pub async fn check_internet_connectivity(client: &reqwest::Client) -> bool {
+    use std::time::Duration;
+    for addr in ["1.1.1.1:443", "8.8.8.8:443"] {
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr)).await
+        {
+            return true;
+        }
+    }
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        client.head("https://www.google.com/generate_204").send(),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

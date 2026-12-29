@@ -72,7 +72,23 @@ export const SettingsModal: React.FC<Props> = ({
     engineInfo?.shutdown_on_complete ?? false
   );
   const [proxyUrl, setProxyUrl] = useState(engineInfo?.proxy_url ?? "");
+  const [closeToTray, setCloseToTray] = useState(
+    engineInfo?.close_to_tray ?? true
+  );
+  const [confirmDelete, setConfirmDelete] = useState(
+    engineInfo?.confirm_delete ?? true
+  );
+  const [preventSleep, setPreventSleep] = useState(
+    engineInfo?.prevent_sleep ?? true
+  );
+  const [autoRetryOnReconnect, setAutoRetryOnReconnect] = useState(
+    engineInfo?.auto_retry_on_reconnect ?? true
+  );
+  const [maxAutoReconnectCycles, setMaxAutoReconnectCycles] = useState(
+    engineInfo?.max_auto_reconnect_cycles ?? 5
+  );
   const [scheduledTime, setScheduledTime] = useState(initScheduledTime);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [sidecars, setSidecars] = useState<SidecarStatus | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installingFfmpeg, setInstallingFfmpeg] = useState(false);
@@ -117,7 +133,13 @@ export const SettingsModal: React.FC<Props> = ({
       setAutoExtractZip(optimal.auto_extract_zip);
       setShutdownOnComplete(optimal.shutdown_on_complete);
       setProxyUrl(optimal.proxy_url ?? "");
+      setCloseToTray(optimal.close_to_tray);
+      setConfirmDelete(optimal.confirm_delete);
+      setPreventSleep(optimal.prevent_sleep);
+      setAutoRetryOnReconnect(optimal.auto_retry_on_reconnect);
+      setMaxAutoReconnectCycles(optimal.max_auto_reconnect_cycles);
       setScheduledTime("");
+      setSaveError(null);
     } finally {
       setResetting(false);
     }
@@ -125,40 +147,53 @@ export const SettingsModal: React.FC<Props> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSaveError(null);
     const num = Number(speedKib);
     const bps = Number.isFinite(num) && num > 0 ? Math.round(num * 1024) : null;
-    await onSaveSettings(
-      {
-        global_speed_limit_bps: bps,
-        max_concurrent_downloads: Math.max(
-          1,
-          Math.min(16, Number(maxConcurrent) || 3)
-        ),
-        default_max_connections: Math.max(
-          1,
-          Math.min(32, Number(defaultConns) || 8)
-        ),
-        min_split_kib: Math.max(64, Math.min(16384, Number(minSplitKib) || 512)),
-        max_retries_per_segment: Math.max(
-          0,
-          Math.min(30, Number(maxRetries) || 6)
-        ),
-        connect_timeout_secs: Math.max(
-          5,
-          Math.min(120, Number(connectTimeout) || 20)
-        ),
-        read_timeout_secs: Math.max(
-          5,
-          Math.min(300, Number(readTimeout) || 30)
-        ),
-        auto_sort: autoSort,
-        auto_extract_zip: autoExtractZip,
-        shutdown_on_complete: shutdownOnComplete,
-        proxy_url: proxyUrl.trim() || null,
-      },
-      scheduledTime
-    );
-    onClose();
+    try {
+      await onSaveSettings(
+        {
+          global_speed_limit_bps: bps,
+          max_concurrent_downloads: Math.max(
+            1,
+            Math.min(16, Number(maxConcurrent) || 3)
+          ),
+          default_max_connections: Math.max(
+            1,
+            Math.min(32, Number(defaultConns) || 8)
+          ),
+          min_split_kib: Math.max(64, Math.min(16384, Number(minSplitKib) || 512)),
+          max_retries_per_segment: Math.max(
+            0,
+            Math.min(30, Number(maxRetries) || 6)
+          ),
+          connect_timeout_secs: Math.max(
+            5,
+            Math.min(120, Number(connectTimeout) || 20)
+          ),
+          read_timeout_secs: Math.max(
+            5,
+            Math.min(300, Number(readTimeout) || 30)
+          ),
+          auto_sort: autoSort,
+          auto_extract_zip: autoExtractZip,
+          shutdown_on_complete: shutdownOnComplete,
+          proxy_url: proxyUrl.trim() || null,
+          close_to_tray: closeToTray,
+          confirm_delete: confirmDelete,
+          prevent_sleep: preventSleep,
+          auto_retry_on_reconnect: autoRetryOnReconnect,
+          max_auto_reconnect_cycles: Math.max(
+            0,
+            Math.min(20, Number(maxAutoReconnectCycles) || 5)
+          ),
+        },
+        scheduledTime
+      );
+      onClose();
+    } catch (err) {
+      setSaveError(String(err));
+    }
   };
 
   const inputClass =
@@ -330,7 +365,7 @@ export const SettingsModal: React.FC<Props> = ({
           <div>
             <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
               Custom Proxy URL (optional: <code>http://</code> or{" "}
-              <code>socks5://</code>, applied on restart)
+              <code>socks5://</code> — hot-reloaded immediately, no restart required)
             </label>
             <input
               type="text"
@@ -339,6 +374,63 @@ export const SettingsModal: React.FC<Props> = ({
               placeholder="socks5://127.0.0.1:1080"
               className={`${inputClass} font-mono`}
             />
+          </div>
+
+          <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3.5 text-xs">
+            <div className="font-semibold text-[var(--text-primary)]">
+              Window, Tray &amp; Resilience Guards
+            </div>
+            <label className="flex cursor-pointer items-center justify-between text-[var(--text-secondary)]">
+              <span>Minimize to System Tray when clicking X (keep downloading)</span>
+              <input
+                type="checkbox"
+                checked={closeToTray}
+                onChange={(e) => setCloseToTray(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between text-[var(--text-secondary)]">
+              <span>Prevent Windows Sleep while downloads are active</span>
+              <input
+                type="checkbox"
+                checked={preventSleep}
+                onChange={(e) => setPreventSleep(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+            </label>
+            <label className="flex cursor-pointer items-center justify-between text-[var(--text-secondary)]">
+              <span>Auto-resume failed downloads when internet reconnects</span>
+              <input
+                type="checkbox"
+                checked={autoRetryOnReconnect}
+                onChange={(e) => setAutoRetryOnReconnect(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+            </label>
+            {autoRetryOnReconnect && (
+              <div className="flex items-center justify-between pl-4 text-[11px] text-[var(--text-muted)]">
+                <span>Max Auto-Reconnect Cycles per file (0–20)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={maxAutoReconnectCycles}
+                  onChange={(e) =>
+                    setMaxAutoReconnectCycles(Number(e.target.value))
+                  }
+                  className="tabular-nums w-16 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                />
+              </div>
+            )}
+            <label className="flex cursor-pointer items-center justify-between text-[var(--text-secondary)]">
+              <span>Confirm before removing downloads</span>
+              <input
+                type="checkbox"
+                checked={confirmDelete}
+                onChange={(e) => setConfirmDelete(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+            </label>
           </div>
 
           <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3.5 text-xs">
@@ -484,6 +576,12 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
             </div>
           </div>
+
+          {saveError && (
+            <div className="rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
+              {saveError}
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 border-t border-[var(--border)] pt-3">
             <button

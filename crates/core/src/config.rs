@@ -4,8 +4,38 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
+use crate::error::{Result, VayulynError};
 use crate::segment::DEFAULT_MIN_SPLIT_BYTES;
+
+/// Validates an optional proxy URL (`http://`, `https://`, `socks5://`, or `socks5h://`).
+pub fn validate_proxy_url(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| VayulynError::InvalidUrl {
+        url: trimmed.to_string(),
+        reason: format!("invalid proxy URL: {e}"),
+    })?;
+    let scheme = parsed.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return Err(VayulynError::InvalidUrl {
+            url: trimmed.to_string(),
+            reason: format!(
+                "unsupported proxy scheme '{scheme}' (expected http, https, socks5, or socks5h)"
+            ),
+        });
+    }
+    if parsed.host_str().is_none() {
+        return Err(VayulynError::InvalidUrl {
+            url: trimmed.to_string(),
+            reason: "proxy URL is missing a hostname".to_string(),
+        });
+    }
+    Ok(())
+}
 
 /// Supported cryptographic checksum algorithms for post-download verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,5 +159,24 @@ impl DownloadRequest {
             speed_limit_bps: None,
             expected_checksum: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_proxy_urls_strictly() {
+        assert!(validate_proxy_url("").is_ok());
+        assert!(validate_proxy_url("   ").is_ok());
+        assert!(validate_proxy_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_proxy_url("https://proxy.example.com:8443").is_ok());
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("socks5h://user:pass@127.0.0.1:1080").is_ok());
+
+        assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
+        assert!(validate_proxy_url("not-a-url").is_err());
+        assert!(validate_proxy_url("socks5://").is_err());
     }
 }

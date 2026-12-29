@@ -14,6 +14,32 @@ use crate::diagnostics::DiagnosticsLogger;
 pub const COMPANION_PORT: u16 = 47_892;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
+/// Attempts to focus an already-running Vayulyn instance via the loopback bridge.
+/// Returns `true` if another instance responded `200 OK` (so this process should exit).
+pub fn try_focus_existing_instance() -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr: SocketAddr = ([127, 0, 0, 1], COMPANION_PORT).into();
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(250)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = format!(
+        "POST /api/v1/focus HTTP/1.1\r\nHost: 127.0.0.1:{COMPANION_PORT}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 128];
+    let Ok(n) = stream.read(&mut buf) else {
+        return false;
+    };
+    String::from_utf8_lossy(&buf[..n]).contains(" 200 ")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterceptPayload {
     pub url: String,
@@ -137,6 +163,12 @@ pub fn spawn_companion_bridge(
                     })
                     .to_string();
                     write_json(&mut socket, 200, &body).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api/v1/focus" {
+                    bring_window_to_front(&app);
+                    write_json(&mut socket, 200, r#"{"ok":true,"focused":true}"#).await;
                     return;
                 }
 

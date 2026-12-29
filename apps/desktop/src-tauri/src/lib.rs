@@ -6,17 +6,17 @@ mod companion;
 mod diagnostics;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use diagnostics::{DiagnosticsLogger, LogEntry, LogLevel};
 use serde::{Deserialize, Serialize};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tokio::sync::Semaphore;
 use vayulyn_core::{
     batch::{
@@ -24,6 +24,7 @@ use vayulyn_core::{
         extract_grabbed_links as core_extract_grabbed_links,
         verify_batch_urls as core_verify_batch_urls, GrabbedBatch, GrabbedLink, VerifiedLink,
     },
+    check_internet_connectivity,
     dash::download_dash_stream,
     hls::download_hls_stream,
     hooks::{
@@ -32,9 +33,11 @@ use vayulyn_core::{
         remux_ts_to_mp4_if_available, schedule_system_shutdown, MediaCancelHandle,
         MediaExtractInfo, SidecarStatus,
     },
+    is_transient_error_message, query_disk_space_async,
     sanitizer::sanitize_filename,
-    DownloadEngine, DownloadEvent, DownloadProgress, DownloadRecord, DownloadRequest,
-    DownloadStatus, DuplicatePolicy, EngineConfig, ExpectedChecksum, ProbeMetadata, Segment,
+    validate_proxy_url, DiskSpaceInfo, DownloadEngine, DownloadEvent, DownloadProgress,
+    DownloadRecord, DownloadRequest, DownloadStatus, DuplicatePolicy, EngineConfig,
+    ExpectedChecksum, ProbeMetadata, Segment, WakeLockGuard,
 };
 
 const fn default_max_concurrent() -> usize {
@@ -54,6 +57,12 @@ const fn default_connect_timeout() -> u64 {
 }
 const fn default_read_timeout() -> u64 {
     30
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_max_auto_reconnect_cycles() -> u32 {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +89,16 @@ struct PersistedSettings {
     shutdown_on_complete: bool,
     #[serde(default)]
     proxy_url: Option<String>,
+    #[serde(default = "default_true")]
+    close_to_tray: bool,
+    #[serde(default = "default_true")]
+    confirm_delete: bool,
+    #[serde(default = "default_true")]
+    prevent_sleep: bool,
+    #[serde(default = "default_true")]
+    auto_retry_on_reconnect: bool,
+    #[serde(default = "default_max_auto_reconnect_cycles")]
+    max_auto_reconnect_cycles: u32,
 }
 
 impl Default for PersistedSettings {
@@ -96,6 +115,28 @@ impl Default for PersistedSettings {
             auto_extract_zip: false,
             shutdown_on_complete: false,
             proxy_url: None,
+            close_to_tray: true,
+            confirm_delete: true,
+            prevent_sleep: true,
+            auto_retry_on_reconnect: true,
+            max_auto_reconnect_cycles: default_max_auto_reconnect_cycles(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SystemHealthStatus {
+    online: bool,
+    wake_lock_active: bool,
+    pending_auto_retries: usize,
+}
+
+impl Default for SystemHealthStatus {
+    fn default() -> Self {
+        Self {
+            online: true,
+            wake_lock_active: false,
+            pending_auto_retries: 0,
         }
     }
 }
@@ -124,12 +165,15 @@ struct AppState {
     engine: DownloadEngine,
     local_bin_dir: PathBuf,
     settings_path: PathBuf,
-    settings_lock: std::sync::Mutex<PersistedSettings>,
+    settings_lock: Arc<std::sync::Mutex<PersistedSettings>>,
     automation: Arc<AutomationFlags>,
     active_media: Arc<std::sync::Mutex<HashMap<String, ActiveMediaJob>>>,
     media_specs: Arc<std::sync::Mutex<HashMap<String, MediaJobSpec>>>,
     media_semaphore: Arc<Semaphore>,
     media_seq: AtomicU64,
+    allow_exit: Arc<AtomicBool>,
+    auto_retry_counts: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    system_health: Arc<std::sync::Mutex<SystemHealthStatus>>,
     logger: DiagnosticsLogger,
 }
 
@@ -150,6 +194,11 @@ struct EngineInfo {
     auto_extract_zip: bool,
     shutdown_on_complete: bool,
     proxy_url: Option<String>,
+    close_to_tray: bool,
+    confirm_delete: bool,
+    prevent_sleep: bool,
+    auto_retry_on_reconnect: bool,
+    max_auto_reconnect_cycles: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +214,16 @@ struct EngineSettingsPayload {
     auto_extract_zip: bool,
     shutdown_on_complete: bool,
     proxy_url: Option<String>,
+    #[serde(default = "default_true")]
+    close_to_tray: bool,
+    #[serde(default = "default_true")]
+    confirm_delete: bool,
+    #[serde(default = "default_true")]
+    prevent_sleep: bool,
+    #[serde(default = "default_true")]
+    auto_retry_on_reconnect: bool,
+    #[serde(default = "default_max_auto_reconnect_cycles")]
+    max_auto_reconnect_cycles: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +265,11 @@ fn build_engine_info(state: &AppState) -> EngineInfo {
             .shutdown_on_complete
             .load(Ordering::Relaxed),
         proxy_url: persisted.proxy_url,
+        close_to_tray: persisted.close_to_tray,
+        confirm_delete: persisted.confirm_delete,
+        prevent_sleep: persisted.prevent_sleep,
+        auto_retry_on_reconnect: persisted.auto_retry_on_reconnect,
+        max_auto_reconnect_cycles: persisted.max_auto_reconnect_cycles,
     }
 }
 
@@ -283,10 +347,6 @@ struct BatchQueueItem {
     referrer_page_url: Option<String>,
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Deserialize)]
 struct BatchQueuePayload {
     items: Vec<BatchQueueItem>,
@@ -331,8 +391,8 @@ async fn verify_batch_urls(
             urls.len()
         ),
     );
-    let results =
-        core_verify_batch_urls(state.engine.http_client(), &urls, &hdrs, 6, resolve).await;
+    let client = state.engine.http_client();
+    let results = core_verify_batch_urls(&client, &urls, &hdrs, 6, resolve).await;
     let online = results.iter().filter(|r| r.online).count();
     let resolved = results.iter().filter(|r| r.was_resolved).count();
     state.logger.info(
@@ -516,6 +576,12 @@ async fn pause_download(
                 job.cancel.cancel();
             }
         }
+        if let Ok(Some(mut rec)) = state.engine.get_download(&download_id) {
+            rec.status = DownloadStatus::Paused;
+            rec.error_message = None;
+            rec.updated_at = chrono::Utc::now();
+            let _ = state.engine.upsert_external_record(&rec);
+        }
         let _ = app.emit(
             "vayulyn://event",
             DownloadEvent::StateChanged {
@@ -539,12 +605,32 @@ fn resume_download(
     state: State<'_, AppState>,
     download_id: String,
 ) -> Result<(), String> {
+    if let Ok(mut counts) = state.auto_retry_counts.lock() {
+        counts.remove(&download_id);
+    }
     if download_id.starts_with("media-") {
         let spec = state
             .media_specs
             .lock()
             .ok()
             .and_then(|g| g.get(&download_id).cloned())
+            .or_else(|| {
+                state
+                    .engine
+                    .get_download(&download_id)
+                    .ok()
+                    .flatten()
+                    .map(|rec| MediaJobSpec {
+                        url: rec.url,
+                        format_spec: None,
+                        audio_only: rec
+                            .content_type
+                            .as_deref()
+                            .is_some_and(|c| c.starts_with("audio/")),
+                        clip_range: None,
+                        save_dir: rec.save_dir,
+                    })
+            })
             .ok_or_else(|| "Media job metadata not found for retry.".to_string())?;
         state.logger.info(
             "ytdlp",
@@ -564,13 +650,136 @@ fn start_all_queued(state: State<'_, AppState>) -> Result<usize, String> {
     let list = state.engine.list_downloads().map_err(|e| e.to_string())?;
     let mut started = 0usize;
     for rec in list {
-        if matches!(rec.status, DownloadStatus::Queued | DownloadStatus::Paused)
+        if !rec.id.starts_with("media-")
+            && matches!(rec.status, DownloadStatus::Queued | DownloadStatus::Paused)
             && state.engine.start_background(&rec.id).is_ok()
         {
             started += 1;
         }
     }
     Ok(started)
+}
+
+#[tauri::command]
+fn retry_all_failed(state: State<'_, AppState>) -> Result<usize, String> {
+    let list = state.engine.list_downloads().map_err(|e| e.to_string())?;
+    let mut retried = 0usize;
+    if let Ok(mut counts) = state.auto_retry_counts.lock() {
+        for rec in &list {
+            if rec.status == DownloadStatus::Failed {
+                counts.remove(&rec.id);
+            }
+        }
+    }
+    for rec in list {
+        if !rec.id.starts_with("media-")
+            && rec.status == DownloadStatus::Failed
+            && state.engine.start_background(&rec.id).is_ok()
+        {
+            retried += 1;
+        }
+    }
+    state.logger.info(
+        "engine",
+        format!("Manual Retry All Failed queued {retried} download(s)"),
+    );
+    Ok(retried)
+}
+
+#[tauri::command]
+async fn pause_all_active(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    let core_paused = state.engine.pause_all().await;
+    let media_ids: Vec<String> = if let Ok(mut guard) = state.active_media.lock() {
+        let entries: Vec<(String, ActiveMediaJob)> = guard.drain().collect();
+        entries
+            .into_iter()
+            .map(|(id, job)| {
+                job.cancel.cancel();
+                id
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for id in &media_ids {
+        if let Ok(Some(mut rec)) = state.engine.get_download(id) {
+            rec.status = DownloadStatus::Paused;
+            rec.error_message = None;
+            rec.updated_at = chrono::Utc::now();
+            let _ = state.engine.upsert_external_record(&rec);
+        }
+        let _ = app.emit(
+            "vayulyn://event",
+            DownloadEvent::StateChanged {
+                download_id: id.clone(),
+                status: DownloadStatus::Paused,
+                error_message: None,
+            },
+        );
+    }
+    Ok(core_paused + media_ids.len())
+}
+
+#[tauri::command]
+async fn check_disk_space(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<Option<DiskSpaceInfo>, String> {
+    let target = path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| state.engine.config().default_download_dir, PathBuf::from);
+    Ok(query_disk_space_async(target).await)
+}
+
+#[tauri::command]
+fn check_duplicate_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<Option<DownloadRecord>, String> {
+    state
+        .engine
+        .find_active_duplicate(&url)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn hide_to_tray(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn safe_quit_app(app: AppHandle) {
+    perform_safe_quit(app);
+}
+
+#[tauri::command]
+fn cancel_shutdown_command(state: State<'_, AppState>) -> EngineInfo {
+    state
+        .automation
+        .shutdown_on_complete
+        .store(false, Ordering::Relaxed);
+    let _ = cancel_system_shutdown();
+    if let Ok(mut guard) = state.settings_lock.lock() {
+        guard.shutdown_on_complete = false;
+        save_persisted_settings(&state.settings_path, &guard);
+    }
+    state
+        .logger
+        .info("system", "Auto-shutdown disarmed / cancelled by user");
+    build_engine_info(&state)
+}
+
+#[tauri::command]
+fn get_system_health(state: State<'_, AppState>) -> SystemHealthStatus {
+    state
+        .system_health
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -593,6 +802,9 @@ async fn delete_download(
     download_id: String,
     delete_files: bool,
 ) -> Result<(), String> {
+    if let Ok(mut counts) = state.auto_retry_counts.lock() {
+        counts.remove(&download_id);
+    }
     if download_id.starts_with("media-") {
         if let Ok(mut guard) = state.active_media.lock() {
             if let Some(job) = guard.remove(&download_id) {
@@ -602,6 +814,12 @@ async fn delete_download(
         if let Ok(mut specs) = state.media_specs.lock() {
             specs.remove(&download_id);
         }
+        if delete_files {
+            if let Ok(Some(rec)) = state.engine.get_download(&download_id) {
+                let _ = std::fs::remove_file(&rec.final_path);
+            }
+        }
+        let _ = state.engine.delete_record_only(&download_id);
         state
             .logger
             .info("ytdlp", format!("Removed media download {download_id}"));
@@ -660,7 +878,12 @@ fn set_automation_flags(
 fn update_engine_settings(
     state: State<'_, AppState>,
     payload: EngineSettingsPayload,
-) -> EngineInfo {
+) -> Result<EngineInfo, String> {
+    let trimmed_proxy = payload.proxy_url.filter(|s| !s.trim().is_empty());
+    if let Some(ref raw) = trimmed_proxy {
+        validate_proxy_url(raw).map_err(|e| e.to_string())?;
+    }
+
     let clean = PersistedSettings {
         global_speed_limit_bps: payload.global_speed_limit_bps.filter(|&v| v > 0),
         max_concurrent_downloads: payload.max_concurrent_downloads.clamp(1, 16),
@@ -672,15 +895,28 @@ fn update_engine_settings(
         auto_sort: payload.auto_sort,
         auto_extract_zip: payload.auto_extract_zip,
         shutdown_on_complete: payload.shutdown_on_complete,
-        proxy_url: payload.proxy_url.filter(|s| !s.trim().is_empty()),
+        proxy_url: trimmed_proxy,
+        close_to_tray: payload.close_to_tray,
+        confirm_delete: payload.confirm_delete,
+        prevent_sleep: payload.prevent_sleep,
+        auto_retry_on_reconnect: payload.auto_retry_on_reconnect,
+        max_auto_reconnect_cycles: payload.max_auto_reconnect_cycles.clamp(0, 20),
     };
 
     state
         .engine
-        .set_global_speed_limit(clean.global_speed_limit_bps);
-    state
-        .engine
-        .set_max_concurrent_downloads(clean.max_concurrent_downloads);
+        .update_runtime_config(|cfg| {
+            cfg.global_speed_limit_bps = clean.global_speed_limit_bps;
+            cfg.max_concurrent_downloads = clean.max_concurrent_downloads;
+            cfg.default_max_connections = clean.default_max_connections;
+            cfg.min_split_bytes = clean.min_split_kib * 1024;
+            cfg.max_retries_per_segment = clean.max_retries_per_segment;
+            cfg.connect_timeout_secs = clean.connect_timeout_secs;
+            cfg.read_timeout_secs = clean.read_timeout_secs;
+            cfg.proxy_url.clone_from(&clean.proxy_url);
+        })
+        .map_err(|e| e.to_string())?;
+
     state
         .automation
         .auto_sort
@@ -701,7 +937,11 @@ fn update_engine_settings(
         *guard = clean;
         save_persisted_settings(&state.settings_path, &guard);
     }
-    build_engine_info(&state)
+    state.logger.info(
+        "engine",
+        "Engine settings updated & hot-reloaded without restart",
+    );
+    Ok(build_engine_info(&state))
 }
 
 #[tauri::command]
@@ -722,12 +962,16 @@ fn set_max_concurrent_downloads(state: State<'_, AppState>, max_concurrent: usiz
 #[tauri::command]
 fn reset_optimal_settings(state: State<'_, AppState>) -> EngineInfo {
     let optimal = PersistedSettings::default();
-    state
-        .engine
-        .set_global_speed_limit(optimal.global_speed_limit_bps);
-    state
-        .engine
-        .set_max_concurrent_downloads(optimal.max_concurrent_downloads);
+    let _ = state.engine.update_runtime_config(|cfg| {
+        cfg.global_speed_limit_bps = optimal.global_speed_limit_bps;
+        cfg.max_concurrent_downloads = optimal.max_concurrent_downloads;
+        cfg.default_max_connections = optimal.default_max_connections;
+        cfg.min_split_bytes = optimal.min_split_kib * 1024;
+        cfg.max_retries_per_segment = optimal.max_retries_per_segment;
+        cfg.connect_timeout_secs = optimal.connect_timeout_secs;
+        cfg.read_timeout_secs = optimal.read_timeout_secs;
+        cfg.proxy_url = None;
+    });
     state
         .automation
         .auto_sort
@@ -923,6 +1167,7 @@ fn spawn_media_worker(
     let emit_id = dl_id;
     let active_media = Arc::clone(&state.active_media);
     let media_sem = Arc::clone(&state.media_semaphore);
+    let media_engine = state.engine.clone();
     let logger = state.logger.clone();
 
     let sidecars = detect_sidecars(Some(&local_bin));
@@ -1029,6 +1274,18 @@ fn spawn_media_worker(
                         final_path.display()
                     ),
                 );
+                if let Ok(Some(mut rec)) = media_engine.get_download(&emit_id) {
+                    rec.status = DownloadStatus::Completed;
+                    rec.final_path.clone_from(&final_path);
+                    rec.part_path.clone_from(&final_path);
+                    if let Ok(meta) = std::fs::metadata(&final_path) {
+                        rec.total_size = Some(meta.len());
+                        rec.downloaded_bytes = meta.len();
+                    }
+                    rec.error_message = None;
+                    rec.updated_at = chrono::Utc::now();
+                    let _ = media_engine.upsert_external_record(&rec);
+                }
                 let _ = app.emit(
                     "vayulyn://event",
                     DownloadEvent::Completed {
@@ -1044,6 +1301,12 @@ fn spawn_media_worker(
                     format!("Media job {emit_id} failed for {}", spec.url),
                     Some(err.to_string()),
                 );
+                if let Ok(Some(mut rec)) = media_engine.get_download(&emit_id) {
+                    rec.status = DownloadStatus::Failed;
+                    rec.error_message = Some(err.to_string());
+                    rec.updated_at = chrono::Utc::now();
+                    let _ = media_engine.upsert_external_record(&rec);
+                }
                 let _ = app.emit(
                     "vayulyn://event",
                     DownloadEvent::StateChanged {
@@ -1143,6 +1406,7 @@ fn download_media_ytdlp(
         updated_at: now,
     };
 
+    let _ = state.engine.upsert_external_record(&initial_rec);
     let _ = app.emit(
         "vayulyn://event",
         DownloadEvent::Added {
@@ -1256,6 +1520,9 @@ async fn extract_zip_archive(path: String) -> Result<String, String> {
 
 #[tauri::command]
 fn open_file_in_os(path: String) -> Result<(), String> {
+    if !Path::new(&path).exists() {
+        return Err(format!("File no longer exists on disk: {path}"));
+    }
     #[cfg(target_os = "windows")]
     {
         let mut cmd = Command::new("cmd");
@@ -1282,6 +1549,9 @@ fn open_file_in_os(path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn reveal_in_explorer(path: String) -> Result<(), String> {
+    if !Path::new(&path).exists() {
+        return Err(format!("File no longer exists on disk: {path}"));
+    }
     #[cfg(target_os = "windows")]
     {
         Command::new("explorer")
@@ -1309,10 +1579,48 @@ fn reveal_in_explorer(path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn perform_safe_quit(app: AppHandle) {
+    let engine = app.state::<AppState>().engine.clone();
+    let active_media = Arc::clone(&app.state::<AppState>().active_media);
+    let allow_exit = Arc::clone(&app.state::<AppState>().allow_exit);
+    let automation = Arc::clone(&app.state::<AppState>().automation);
+    let logger = app.state::<AppState>().logger.clone();
+
+    tauri::async_runtime::spawn(async move {
+        logger.info("system", "Safe exit requested — checkpointing active downloads...");
+        automation
+            .shutdown_on_complete
+            .store(false, Ordering::Relaxed);
+        let _ = cancel_system_shutdown();
+
+        let _ = engine.pause_all().await;
+        if let Ok(mut guard) = active_media.lock() {
+            for (id, job) in guard.drain() {
+                job.cancel.cancel();
+                if let Ok(Some(mut rec)) = engine.get_download(&id) {
+                    rec.status = DownloadStatus::Paused;
+                    rec.error_message = None;
+                    rec.updated_at = chrono::Utc::now();
+                    let _ = engine.upsert_external_record(&rec);
+                }
+            }
+        }
+        allow_exit.store(true, Ordering::SeqCst);
+        logger.info("system", "Safe exit complete.");
+        app.exit(0);
+    });
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Vayulyn", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Vayulyn", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &quit])?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let resume_all =
+        MenuItem::with_id(app, "resume_all", "Resume All Queued", true, None::<&str>)?;
+    let pause_all =
+        MenuItem::with_id(app, "pause_all", "Pause All Active", true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Vayulyn (Safe Exit)", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &sep1, &resume_all, &pause_all, &sep2, &quit])?;
 
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -1320,12 +1628,60 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
             }
+            "resume_all" => {
+                let engine = app.state::<AppState>().engine.clone();
+                if let Ok(list) = engine.list_downloads() {
+                    for rec in list {
+                        if !rec.id.starts_with("media-")
+                            && matches!(rec.status, DownloadStatus::Queued | DownloadStatus::Paused)
+                        {
+                            let _ = engine.start_background(&rec.id);
+                        }
+                    }
+                }
+                let _ = app.emit("vayulyn://toast", "Resumed queued downloads from System Tray.");
+            }
+            "pause_all" => {
+                let app_bg = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let engine = app_bg.state::<AppState>().engine.clone();
+                    let active_media = Arc::clone(&app_bg.state::<AppState>().active_media);
+                    let core_n = engine.pause_all().await;
+                    let mut media_n = 0usize;
+                    if let Ok(mut guard) = active_media.lock() {
+                        for (id, job) in guard.drain() {
+                            job.cancel.cancel();
+                            media_n += 1;
+                            if let Ok(Some(mut rec)) = engine.get_download(&id) {
+                                rec.status = DownloadStatus::Paused;
+                                rec.error_message = None;
+                                rec.updated_at = chrono::Utc::now();
+                                let _ = engine.upsert_external_record(&rec);
+                            }
+                            let _ = app_bg.emit(
+                                "vayulyn://event",
+                                DownloadEvent::StateChanged {
+                                    download_id: id,
+                                    status: DownloadStatus::Paused,
+                                    error_message: None,
+                                },
+                            );
+                        }
+                    }
+                    let total = core_n + media_n;
+                    let _ = app_bg.emit(
+                        "vayulyn://toast",
+                        format!("Paused {total} active download(s) from System Tray."),
+                    );
+                });
+            }
             "quit" => {
-                app.exit(0);
+                perform_safe_quit(app.clone());
             }
             _ => {}
         })
@@ -1338,6 +1694,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             {
                 let app = tray.app_handle();
                 if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.unminimize();
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
@@ -1377,7 +1734,9 @@ fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PathBuf, PersistedSetting
         .join("Vayulyn");
     let bin_dir = data_dir.join("bin");
     let settings_path = data_dir.join("settings.json");
-    let persisted = load_persisted_settings(&settings_path);
+    let mut persisted = load_persisted_settings(&settings_path);
+    // Safety guard: never carry over armed "Auto-Shutdown PC" across restarts.
+    persisted.shutdown_on_complete = false;
 
     let cfg = EngineConfig {
         default_download_dir: download_dir,
@@ -1397,6 +1756,12 @@ fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PathBuf, PersistedSetting
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Single-instance guard: if Vayulyn is already running (e.g. minimized in System Tray),
+    // focus the existing window instead of spawning a second instance fighting over SQLite & port 47892.
+    if companion::try_focus_existing_instance() {
+        return;
+    }
+
     let (cfg, data_dir, local_bin_dir, settings_path, persisted) = default_paths();
     let default_dir = cfg.default_download_dir.clone();
     let max_media_concurrent = cfg.max_concurrent_downloads.clamp(1, 16);
@@ -1405,13 +1770,14 @@ pub fn run() {
     logger.info(
         "system",
         format!(
-            "Vayulyn v{} starting (os={}, yt-dlp={}, ffmpeg={}, max_concurrent={}, default_conns={})",
+            "Vayulyn v{} starting (os={}, yt-dlp={}, ffmpeg={}, max_concurrent={}, default_conns={}, close_to_tray={})",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             sidecars_boot.ytdlp_available,
             sidecars_boot.ffmpeg_available,
             max_media_concurrent,
-            persisted.default_max_connections
+            persisted.default_max_connections,
+            persisted.close_to_tray
         ),
     );
     let engine = DownloadEngine::new(cfg).expect("failed to initialize Vayulyn core engine");
@@ -1420,9 +1786,22 @@ pub fn run() {
         auto_extract_zip: AtomicBool::new(persisted.auto_extract_zip),
         shutdown_on_complete: AtomicBool::new(persisted.shutdown_on_complete),
     });
+    let settings_arc = Arc::new(std::sync::Mutex::new(persisted));
+    let active_media_arc: Arc<std::sync::Mutex<HashMap<String, ActiveMediaJob>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let allow_exit = Arc::new(AtomicBool::new(false));
+    let auto_retry_counts: Arc<std::sync::Mutex<HashMap<String, u32>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let system_health = Arc::new(std::sync::Mutex::new(SystemHealthStatus::default()));
 
     let event_engine = engine.clone();
     let companion_engine = engine.clone();
+    let watchdog_engine = engine.clone();
+    let watchdog_settings = Arc::clone(&settings_arc);
+    let watchdog_media = Arc::clone(&active_media_arc);
+    let watchdog_retries = Arc::clone(&auto_retry_counts);
+    let watchdog_health = Arc::clone(&system_health);
+    let watchdog_logger = logger.clone();
     let post_automation = Arc::clone(&automation);
     let setup_logger = logger.clone();
     let event_logger = logger.clone();
@@ -1432,13 +1811,63 @@ pub fn run() {
             engine,
             local_bin_dir,
             settings_path,
-            settings_lock: std::sync::Mutex::new(persisted),
+            settings_lock: settings_arc,
             automation,
-            active_media: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_media: active_media_arc,
             media_specs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             media_semaphore: Arc::new(Semaphore::new(max_media_concurrent)),
             media_seq: AtomicU64::new(0),
+            allow_exit,
+            auto_retry_counts,
+            system_health,
             logger,
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let state = app.state::<AppState>();
+                if state.allow_exit.load(Ordering::SeqCst) {
+                    return;
+                }
+                let close_to_tray = state
+                    .settings_lock
+                    .lock()
+                    .map(|g| g.close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    state.logger.info(
+                        "system",
+                        "Window closed -> minimized to System Tray (downloads continue)",
+                    );
+                    let _ = app.emit(
+                        "vayulyn://toast",
+                        "Minimized to System Tray — downloads keep running in the background.",
+                    );
+                } else {
+                    let core_active = state.engine.list_downloads().map_or(0, |list| {
+                        list.iter()
+                            .filter(|d| {
+                                !d.id.starts_with("media-")
+                                    && matches!(
+                                        d.status,
+                                        DownloadStatus::Queued
+                                            | DownloadStatus::Probing
+                                            | DownloadStatus::Downloading
+                                            | DownloadStatus::Verifying
+                                    )
+                            })
+                            .count()
+                    });
+                    let media_active = state.active_media.lock().map_or(0, |g| g.len());
+                    let total_active = core_active + media_active;
+                    if total_active > 0 {
+                        api.prevent_close();
+                        let _ = window.emit("vayulyn://close-confirm", total_active);
+                    }
+                }
+            }
         })
         .setup(move |app| {
             setup_logger.attach_app(app.handle().clone());
@@ -1448,6 +1877,147 @@ pub fn run() {
                 app.handle().clone(),
                 setup_logger.clone(),
             );
+
+            // Background Wake-Lock & Network Auto-Reconnect Watchdog.
+            let watchdog_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut wake_guard: Option<WakeLockGuard> = None;
+                let mut idle_ticks = 0u32;
+                let mut tick = 0u64;
+                let mut last_health = SystemHealthStatus::default();
+
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tick += 1;
+
+                    let (prevent_sleep, auto_retry_enabled, max_cycles) = watchdog_settings
+                        .lock()
+                        .map(|g| {
+                            (
+                                g.prevent_sleep,
+                                g.auto_retry_on_reconnect,
+                                g.max_auto_reconnect_cycles,
+                            )
+                        })
+                        .unwrap_or((true, true, 5));
+
+                    let core_active = watchdog_engine.active_count().await;
+                    let media_active = watchdog_media.lock().map_or(0, |g| g.len());
+                    let active_now = core_active + media_active;
+
+                    if prevent_sleep && active_now > 0 {
+                        idle_ticks = 0;
+                        if wake_guard.is_none() {
+                            wake_guard = WakeLockGuard::acquire();
+                            if wake_guard.is_some() {
+                                watchdog_logger.info(
+                                    "system",
+                                    "Wake-Lock engaged (keeping PC awake during active downloads)",
+                                );
+                            }
+                        }
+                    } else {
+                        idle_ticks += 1;
+                        if wake_guard.is_some() && (!prevent_sleep || idle_ticks >= 2) {
+                            wake_guard = None;
+                            watchdog_logger.info(
+                                "system",
+                                "Wake-Lock released (all downloads idle/paused)",
+                            );
+                        }
+                    }
+
+                    let mut next_online = last_health.online;
+                    let mut pending_retries = 0usize;
+
+                    if auto_retry_enabled && max_cycles > 0 && tick.is_multiple_of(2) {
+                        let candidates: Vec<DownloadRecord> = watchdog_engine
+                            .list_downloads()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|rec| {
+                                if rec.id.starts_with("media-")
+                                    || rec.status != DownloadStatus::Failed
+                                {
+                                    return false;
+                                }
+                                let is_transient = rec
+                                    .error_message
+                                    .as_deref()
+                                    .is_some_and(is_transient_error_message);
+                                if !is_transient {
+                                    return false;
+                                }
+                                let used = watchdog_retries
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&rec.id).copied())
+                                    .unwrap_or(0);
+                                used < max_cycles
+                            })
+                            .collect();
+
+                        if !candidates.is_empty() {
+                            pending_retries = candidates.len();
+                            let client = watchdog_engine.http_client();
+                            let is_online = check_internet_connectivity(&client).await;
+                            next_online = is_online;
+
+                            if is_online {
+                                let mut resumed = 0usize;
+                                for rec in candidates {
+                                    let allowed = watchdog_retries
+                                        .lock()
+                                        .map(|mut g| {
+                                            let c = g.entry(rec.id.clone()).or_insert(0);
+                                            if *c < max_cycles {
+                                                *c += 1;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if allowed && watchdog_engine.start_background(&rec.id).is_ok()
+                                    {
+                                        resumed += 1;
+                                    }
+                                }
+                                if resumed > 0 {
+                                    pending_retries = 0;
+                                    watchdog_logger.info(
+                                        "network",
+                                        format!(
+                                            "Connection restored — auto-resumed {resumed} transient failed download(s)"
+                                        ),
+                                    );
+                                    let _ = watchdog_app.emit(
+                                        "vayulyn://toast",
+                                        format!(
+                                            "Connection restored — auto-resuming {resumed} download(s)."
+                                        ),
+                                    );
+                                }
+                            }
+                        } else {
+                            next_online = true;
+                        }
+                    }
+
+                    let current = SystemHealthStatus {
+                        online: next_online,
+                        wake_lock_active: wake_guard.is_some(),
+                        pending_auto_retries: pending_retries,
+                    };
+                    if current != last_health {
+                        last_health = current.clone();
+                        if let Ok(mut g) = watchdog_health.lock() {
+                            *g = current.clone();
+                        }
+                        let _ = watchdog_app.emit("vayulyn://system-status", &current);
+                    }
+                }
+            });
 
             let app_handle = app.handle().clone();
             let mut rx = event_engine.subscribe();
@@ -1556,6 +2126,14 @@ pub fn run() {
             pause_download,
             resume_download,
             start_all_queued,
+            retry_all_failed,
+            pause_all_active,
+            check_disk_space,
+            check_duplicate_url,
+            hide_to_tray,
+            safe_quit_app,
+            cancel_shutdown_command,
+            get_system_health,
             refresh_download_link,
             delete_download,
             set_global_speed_limit,

@@ -11,8 +11,143 @@
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, VayulynError};
+
+/// Safety margin kept free beyond the file's remaining allocation requirement (16 MiB).
+pub const DISK_SAFETY_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Available and total disk space snapshot for a target directory's volume.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpaceInfo {
+    pub path: String,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Queries free & total space on the volume hosting `path` without `unsafe` code.
+#[must_use]
+pub fn query_disk_space(path: &Path) -> Option<DiskSpaceInfo> {
+    let mut probe = path.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let resolved = if probe.as_os_str().is_empty() {
+        std::env::current_dir().ok()?
+    } else {
+        std::fs::canonicalize(&probe).unwrap_or(probe)
+    };
+
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let bytes = stripped.as_bytes();
+        let letter = if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            (bytes[0] as char).to_ascii_uppercase()
+        } else {
+            return None;
+        };
+        let drive_label = format!("{letter}:\\");
+        let ps_cmd = format!(
+            "$d=[System.IO.DriveInfo]::new('{letter}'); if ($d.IsReady) {{ Write-Output \"$($d.AvailableFreeSpace) $($d.TotalSize)\" }}"
+        );
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd]);
+        crate::hooks::hide_console_window(&mut cmd);
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut parts = text.split_whitespace();
+        let available_bytes = parts.next()?.parse::<u64>().ok()?;
+        let total_bytes = parts.next()?.parse::<u64>().ok()?;
+        Some(DiskSpaceInfo {
+            path: drive_label,
+            available_bytes,
+            total_bytes,
+        })
+    }
+
+    #[cfg(unix)]
+    {
+        let out = std::process::Command::new("df")
+            .args(["-k", "-P"])
+            .arg(&resolved)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            return None;
+        }
+        let total_bytes = cols[1].parse::<u64>().ok()?.saturating_mul(1024);
+        let available_bytes = cols[3].parse::<u64>().ok()?.saturating_mul(1024);
+        Some(DiskSpaceInfo {
+            path: resolved.to_string_lossy().into_owned(),
+            available_bytes,
+            total_bytes,
+        })
+    }
+}
+
+/// Async wrapper around [`query_disk_space`].
+pub async fn query_disk_space_async(path: PathBuf) -> Option<DiskSpaceInfo> {
+    tokio::task::spawn_blocking(move || query_disk_space(&path))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Verifies that `dir` exists (or can be created) and accepts new files.
+pub fn ensure_writable_directory(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| VayulynError::InvalidDestination {
+        path: dir.to_string_lossy().into_owned(),
+        reason: format!("cannot create directory: {e}"),
+    })?;
+    let probe_path = dir.join(format!(".vayulyn_probe_{}", uuid::Uuid::new_v4()));
+    let _file = File::create(&probe_path).map_err(|e| VayulynError::InvalidDestination {
+        path: dir.to_string_lossy().into_owned(),
+        reason: format!("directory is not writable: {e}"),
+    })?;
+    let _ = std::fs::remove_file(&probe_path);
+    Ok(())
+}
+
+/// Verifies the target volume has enough free space for the remaining bytes of a file.
+pub fn check_disk_space_for_file(
+    save_dir: &Path,
+    required_bytes: u64,
+    already_allocated_bytes: u64,
+) -> Result<()> {
+    let needed = required_bytes.saturating_sub(already_allocated_bytes);
+    if needed == 0 {
+        return Ok(());
+    }
+    if let Some(info) = query_disk_space(save_dir) {
+        if info.available_bytes < needed.saturating_add(DISK_SAFETY_MARGIN_BYTES) {
+            return Err(VayulynError::InsufficientDiskSpace {
+                required_bytes: needed,
+                available_bytes: info.available_bytes,
+                path: info.path,
+            });
+        }
+    }
+    Ok(())
+}
 
 /// Thread-safe random-access writer backed by a single OS file handle.
 ///
@@ -98,6 +233,9 @@ impl PartFileWriter {
 }
 
 /// Atomically renames `part_path` to `final_path` after ensuring all handles are dropped.
+///
+/// Retries briefly on transient antivirus / Windows Defender sharing violations (`PermissionDenied`,
+/// OS errors 5/32) and falls back to copy+remove on cross-device moves (`EXDEV` / OS error 17).
 pub async fn finalize_part_file(part_path: PathBuf, final_path: PathBuf) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || {
         let target = resolve_non_colliding_path(&final_path);
@@ -106,6 +244,30 @@ pub async fn finalize_part_file(part_path: PathBuf, final_path: PathBuf) -> Resu
                 std::fs::create_dir_all(parent)?;
             }
         }
+
+        let max_attempts = 10u32;
+        for attempt in 0..max_attempts {
+            match std::fs::rename(&part_path, &target) {
+                Ok(()) => return Ok(target),
+                Err(err) => {
+                    let raw_os = err.raw_os_error();
+                    let is_cross_device = raw_os == Some(17) || raw_os == Some(18);
+                    if is_cross_device {
+                        std::fs::copy(&part_path, &target)?;
+                        let _ = std::fs::remove_file(&part_path);
+                        return Ok(target);
+                    }
+                    let is_transient_lock = err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(raw_os, Some(5 | 32 | 33));
+                    if is_transient_lock && attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(100 + u64::from(attempt) * 50));
+                        continue;
+                    }
+                    return Err(VayulynError::from(err));
+                }
+            }
+        }
+
         std::fs::rename(&part_path, &target)?;
         Ok(target)
     })
@@ -203,6 +365,20 @@ mod tests {
             .expect("atomic rename");
         assert!(!part.exists());
         assert_eq!(std::fs::read(&saved).expect("read final"), b"HELLO WORLD!");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checks_writable_dir_and_disk_space_guard() {
+        let dir = std::env::temp_dir().join(format!("vayulyn-disk-{}", uuid::Uuid::new_v4()));
+        ensure_writable_directory(&dir).expect("temp dir should be writable");
+        let info = query_disk_space(&dir).expect("should report disk space");
+        assert!(info.total_bytes > 0);
+        assert!(info.available_bytes > 0);
+
+        assert!(check_disk_space_for_file(&dir, 1024, 0).is_ok());
+        assert!(check_disk_space_for_file(&dir, u64::MAX / 2, 0).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

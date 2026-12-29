@@ -129,6 +129,11 @@ export interface EngineInfo {
   auto_extract_zip: boolean;
   shutdown_on_complete: boolean;
   proxy_url?: string | null;
+  close_to_tray: boolean;
+  confirm_delete: boolean;
+  prevent_sleep: boolean;
+  auto_retry_on_reconnect: boolean;
+  max_auto_reconnect_cycles: number;
 }
 
 export interface EngineSettingsPayload {
@@ -143,6 +148,23 @@ export interface EngineSettingsPayload {
   auto_extract_zip: boolean;
   shutdown_on_complete: boolean;
   proxy_url: string | null;
+  close_to_tray: boolean;
+  confirm_delete: boolean;
+  prevent_sleep: boolean;
+  auto_retry_on_reconnect: boolean;
+  max_auto_reconnect_cycles: number;
+}
+
+export interface DiskSpaceInfo {
+  path: string;
+  available_bytes: number;
+  total_bytes: number;
+}
+
+export interface SystemHealthStatus {
+  online: boolean;
+  wake_lock_active: boolean;
+  pending_auto_retries: number;
 }
 
 export interface SidecarStatus {

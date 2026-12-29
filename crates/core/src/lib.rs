@@ -22,10 +22,16 @@ pub mod throttle;
 
 pub use checksum::{compute_file_checksum, verify_file_checksum};
 pub use config::{
-    ChecksumAlgorithm, DownloadRequest, DuplicatePolicy, EngineConfig, ExpectedChecksum,
+    validate_proxy_url, ChecksumAlgorithm, DownloadRequest, DuplicatePolicy, EngineConfig,
+    ExpectedChecksum,
 };
 pub use engine::{DownloadEngine, DownloadEvent, DownloadProgress};
-pub use error::{Result, VayulynError};
+pub use error::{is_transient_error_message, Result, VayulynError};
+pub use hooks::{check_internet_connectivity, WakeLockGuard};
+pub use io::{
+    check_disk_space_for_file, ensure_writable_directory, query_disk_space, query_disk_space_async,
+    DiskSpaceInfo,
+};
 pub use probe::ProbeMetadata;
 pub use sanitizer::sanitize_filename;
 pub use segment::{Segment, SegmentPlanner, SegmentStatus, DEFAULT_MIN_SPLIT_BYTES};

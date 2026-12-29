@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AddDownloadPayload,
   BatchQueuePayload,
+  DiskSpaceInfo,
   DownloadEvent,
   DownloadRecord,
   EngineInfo,
@@ -14,6 +15,7 @@ import type {
   ProbeMetadata,
   Segment,
   SidecarStatus,
+  SystemHealthStatus,
   VerifiedLink,
 } from "./types";
 
@@ -68,6 +70,16 @@ export const api = {
   resumeDownload: (downloadId: string) =>
     invoke<void>("resume_download", { downloadId }),
   startAllQueued: () => invoke<number>("start_all_queued"),
+  retryAllFailed: () => invoke<number>("retry_all_failed"),
+  pauseAllActive: () => invoke<number>("pause_all_active"),
+  checkDiskSpace: (path?: string) =>
+    invoke<DiskSpaceInfo | null>("check_disk_space", { path }),
+  checkDuplicateUrl: (url: string) =>
+    invoke<DownloadRecord | null>("check_duplicate_url", { url }),
+  hideToTray: () => invoke<void>("hide_to_tray"),
+  safeQuitApp: () => invoke<void>("safe_quit_app"),
+  cancelShutdown: () => invoke<EngineInfo>("cancel_shutdown_command"),
+  getSystemHealth: () => invoke<SystemHealthStatus>("get_system_health"),
   refreshDownloadLink: (downloadId: string, newUrl: string) =>
     invoke<void>("refresh_download_link", { downloadId, newUrl }),
   deleteDownload: (downloadId: string, deleteFiles: boolean) =>
@@ -156,6 +168,14 @@ export const api = {
     listen<string>("vayulyn://toast", (evt) => handler(evt.payload)),
   onLog: (handler: (entry: LogEntry) => void): Promise<UnlistenFn> =>
     listen<LogEntry>("vayulyn://log", (evt) => handler(evt.payload)),
+  onCloseConfirm: (handler: (activeCount: number) => void): Promise<UnlistenFn> =>
+    listen<number>("vayulyn://close-confirm", (evt) => handler(evt.payload)),
+  onSystemStatus: (
+    handler: (status: SystemHealthStatus) => void
+  ): Promise<UnlistenFn> =>
+    listen<SystemHealthStatus>("vayulyn://system-status", (evt) =>
+      handler(evt.payload)
+    ),
 };
 
 export function formatBytes(bytes?: number | null): string {

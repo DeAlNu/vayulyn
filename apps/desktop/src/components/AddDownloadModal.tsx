@@ -18,6 +18,8 @@ import { api, formatBytes, formatDuration } from "../api";
 import type {
   AddDownloadPayload,
   ChecksumAlgorithm,
+  DiskSpaceInfo,
+  DownloadRecord,
   DuplicatePolicy,
   FileCategory,
   GrabbedBatch,
@@ -27,6 +29,28 @@ import type {
   SidecarStatus,
   VerifiedLink,
 } from "../types";
+
+function normalizeAndValidateUrl(raw: string): { url: string | null; error: string | null } {
+  const cleaned = raw.trim().replace(/^["'<>]+|["'<>]+$/g, "");
+  if (!cleaned) {
+    return { url: null, error: "Please enter a valid HTTP or HTTPS URL." };
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        url: null,
+        error: `Unsupported URL scheme "${parsed.protocol}" (expected http:// or https://).`,
+      };
+    }
+    return { url: parsed.toString(), error: null };
+  } catch {
+    return {
+      url: null,
+      error: "Invalid URL format. Make sure it starts with http:// or https://.",
+    };
+  }
+}
 import { translations, type Locale } from "../i18n";
 
 type ModalTab = "direct" | "media" | "batch";
@@ -88,6 +112,9 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [checksumHex, setChecksumHex] = useState("");
   const [probe, setProbe] = useState<ProbeMetadata | null>(null);
   const [probing, setProbing] = useState(false);
+  const [diskSpace, setDiskSpace] = useState<DiskSpaceInfo | null>(null);
+  const [duplicateMatch, setDuplicateMatch] = useState<DownloadRecord | null>(null);
+  const [allowDuplicate, setAllowDuplicate] = useState(false);
 
   // Video / 1000+ Sites (yt-dlp) state
   const [mediaUrl, setMediaUrl] = useState(
@@ -236,13 +263,43 @@ export const AddDownloadModal: React.FC<Props> = ({
     return out;
   };
 
+  useEffect(() => {
+    const targetDir = saveDir.trim() || defaultDir;
+    if (!targetDir) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      void api
+        .checkDiskSpace(targetDir)
+        .then((info) => {
+          if (active) setDiskSpace(info);
+        })
+        .catch(() => {
+          if (active) setDiskSpace(null);
+        });
+    }, 250);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [saveDir, defaultDir]);
+
   const handleProbeDirect = async () => {
-    if (!url.trim()) return;
+    const check = normalizeAndValidateUrl(url);
+    if (!check.url) {
+      setError(check.error);
+      return;
+    }
+    setUrl(check.url);
     setError(null);
     setProbing(true);
     try {
-      const meta = await api.probeUrl(url.trim(), parseHeadersText());
+      const [meta, dup] = await Promise.all([
+        api.probeUrl(check.url, parseHeadersText()),
+        api.checkDuplicateUrl(check.url).catch(() => null),
+      ]);
       setProbe(meta);
+      setDuplicateMatch(dup);
+      setAllowDuplicate(false);
       if (!filename.trim()) setFilename(meta.filename);
     } catch (e) {
       setError(String(e));
@@ -253,11 +310,18 @@ export const AddDownloadModal: React.FC<Props> = ({
 
   const handleDirectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!url.trim()) return;
+    if (submitLockRef.current) return;
+    const check = normalizeAndValidateUrl(url);
+    if (!check.url) {
+      setError(check.error);
+      return;
+    }
+    const target = check.url;
+    setUrl(target);
     setError(null);
+    submitLockRef.current = true;
     setSubmitting(true);
     try {
-      const target = url.trim();
       const lower = target.toLowerCase();
       if (lower.includes(".m3u8") || lower.includes(".mpd")) {
         const savedPath = await api.downloadStreamUrl(
@@ -269,6 +333,19 @@ export const AddDownloadModal: React.FC<Props> = ({
         onNotify(`Stream downloaded: ${savedPath}`);
         onClose();
         return;
+      }
+
+      if (!allowDuplicate) {
+        const dup = await api.checkDuplicateUrl(target).catch(() => null);
+        if (dup) {
+          setDuplicateMatch(dup);
+          setError(
+            `This URL already exists in your list as "${dup.filename}" (${dup.status}). Click "Download Anyway" to add another copy.`
+          );
+          submitLockRef.current = false;
+          setSubmitting(false);
+          return;
+        }
       }
 
       const limitNum = Number(speedLimitKib);
@@ -291,6 +368,7 @@ export const AddDownloadModal: React.FC<Props> = ({
       onClose();
     } catch (err) {
       setError(String(err));
+      submitLockRef.current = false;
     } finally {
       setSubmitting(false);
     }
@@ -505,6 +583,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   }, [selectedBatchUrls, verifiedMap]);
 
   const handleQueueBatch = async () => {
+    if (submitLockRef.current) return;
     const selectedItems = grabbedLinks
       .filter((l) => selectedBatchUrls.has(l.url))
       .map((l) => {
@@ -520,6 +599,7 @@ export const AddDownloadModal: React.FC<Props> = ({
         };
       });
     if (selectedItems.length === 0) return;
+    submitLockRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
@@ -545,6 +625,7 @@ export const AddDownloadModal: React.FC<Props> = ({
       onClose();
     } catch (err) {
       setError(String(err));
+      submitLockRef.current = false;
     } finally {
       setSubmitting(false);
     }
@@ -721,6 +802,24 @@ export const AddDownloadModal: React.FC<Props> = ({
                 </div>
               )}
 
+              {duplicateMatch && !allowDuplicate && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2 text-xs text-[var(--warn)]">
+                  <span>
+                    Duplicate detected: <strong>{duplicateMatch.filename}</strong> ({duplicateMatch.status}).
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAllowDuplicate(true);
+                      setError(null);
+                    }}
+                    className="rounded border border-[var(--warn-border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    Download Anyway
+                  </button>
+                </div>
+              )}
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
@@ -735,8 +834,23 @@ export const AddDownloadModal: React.FC<Props> = ({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                    {t.modal.saveDirLabel}
+                  <label className="mb-1 flex items-center justify-between text-xs font-medium text-[var(--text-secondary)]">
+                    <span>{t.modal.saveDirLabel}</span>
+                    {diskSpace && (
+                      <span
+                        className="tabular-nums font-mono text-[10px]"
+                        style={{
+                          color:
+                            probe?.content_length &&
+                            diskSpace.available_bytes <
+                              probe.content_length + 100 * 1024 * 1024
+                              ? "var(--danger)"
+                              : "var(--text-muted)",
+                        }}
+                      >
+                        Free: {formatBytes(diskSpace.available_bytes)} ({diskSpace.path})
+                      </span>
+                    )}
                   </label>
                   <input
                     type="text"
@@ -1553,8 +1667,26 @@ export const AddDownloadModal: React.FC<Props> = ({
                       </code>
                     </span>
                     {selectedBatchTotalBytes > 0 && (
-                      <span className="font-mono font-semibold text-[var(--success)]">
+                      <span
+                        className="font-mono font-semibold"
+                        style={{
+                          color:
+                            diskSpace &&
+                            diskSpace.available_bytes <
+                              selectedBatchTotalBytes + 100 * 1024 * 1024
+                              ? "var(--danger)"
+                              : "var(--success)",
+                        }}
+                      >
                         Verified Total: {formatBytes(selectedBatchTotalBytes)}
+                        {diskSpace
+                          ? ` / ${formatBytes(diskSpace.available_bytes)} free`
+                          : ""}
+                      </span>
+                    )}
+                    {selectedBatchTotalBytes === 0 && diskSpace && (
+                      <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                        Disk free: {formatBytes(diskSpace.available_bytes)} ({diskSpace.path})
                       </span>
                     )}
                   </div>

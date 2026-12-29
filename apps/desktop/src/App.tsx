@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   Archive,
   CheckCircle2,
   ChevronDown,
@@ -22,6 +23,7 @@ import {
   Pause,
   Play,
   Plus,
+  Power,
   RefreshCw,
   Search,
   Settings,
@@ -30,6 +32,7 @@ import {
   Terminal,
   Trash2,
   Waves,
+  WifiOff,
 } from "lucide-react";
 import {
   api,
@@ -54,6 +57,7 @@ import type {
   LogEntry,
   LogLevel,
   Segment,
+  SystemHealthStatus,
 } from "./types";
 
 type CategoryKey =
@@ -159,6 +163,16 @@ export default function App() {
   const [logLevelFilter, setLogLevelFilter] = useState<"ALL" | LogLevel>("ALL");
   const [logSearch, setLogSearch] = useState("");
   const [toast, setToast] = useState<string | null>(null);
+  const [systemHealth, setSystemHealth] = useState<SystemHealthStatus>({
+    online: true,
+    wake_lock_active: false,
+    pending_auto_retries: 0,
+  });
+  const [deleteTarget, setDeleteTarget] = useState<DownloadRecord | null>(null);
+  const [deleteWithFile, setDeleteWithFile] = useState(false);
+  const [closeConfirmCount, setCloseConfirmCount] = useState<number | null>(
+    null
+  );
 
   const t = translations[locale];
 
@@ -204,6 +218,8 @@ export default function App() {
         setShowAdd(false);
         setShowSettings(false);
         setRefreshTarget(null);
+        setDeleteTarget(null);
+        setCloseConfirmCount(null);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
@@ -244,15 +260,21 @@ export default function App() {
     let mounted = true;
     const bootstrap = async () => {
       try {
-        const [info, list, recentLogs] = await Promise.all([
+        const [info, list, recentLogs, health] = await Promise.all([
           api.getEngineInfo(),
           api.listDownloads(),
           api.getRecentLogs(300),
+          api.getSystemHealth().catch(() => ({
+            online: true,
+            wake_lock_active: false,
+            pending_auto_retries: 0,
+          })),
         ]);
         if (!mounted) return;
         setEngineInfo(info);
         setDownloads(list);
         setLogs(recentLogs);
+        setSystemHealth(health);
         if (list.length > 0) setSelectedId(list[0].id);
       } catch (err) {
         console.error("Failed to bootstrap Vayulyn:", err);
@@ -285,6 +307,8 @@ export default function App() {
     let unlistenBatch: (() => void) | undefined;
     let unlistenToast: (() => void) | undefined;
     let unlistenLog: (() => void) | undefined;
+    let unlistenCloseConfirm: (() => void) | undefined;
+    let unlistenSystemStatus: (() => void) | undefined;
 
     void api
       .onEvent((evt: DownloadEvent) => {
@@ -423,6 +447,24 @@ export default function App() {
         unlistenLog = fn;
       });
 
+    void api
+      .onCloseConfirm((activeCount: number) => {
+        if (!mounted) return;
+        setCloseConfirmCount(activeCount);
+      })
+      .then((fn) => {
+        unlistenCloseConfirm = fn;
+      });
+
+    void api
+      .onSystemStatus((status: SystemHealthStatus) => {
+        if (!mounted) return;
+        setSystemHealth(status);
+      })
+      .then((fn) => {
+        unlistenSystemStatus = fn;
+      });
+
     return () => {
       mounted = false;
       window.removeEventListener("error", onWindowError);
@@ -433,6 +475,8 @@ export default function App() {
       if (unlistenBatch) unlistenBatch();
       if (unlistenToast) unlistenToast();
       if (unlistenLog) unlistenLog();
+      if (unlistenCloseConfirm) unlistenCloseConfirm();
+      if (unlistenSystemStatus) unlistenSystemStatus();
     };
   }, []);
 
@@ -616,19 +660,77 @@ export default function App() {
     notify(`Live Max Concurrent Downloads set to ${updated.max_concurrent_downloads}.`);
   };
 
+  const failedCount = useMemo(
+    () => downloads.filter((d) => d.status === "failed").length,
+    [downloads]
+  );
+
   const handlePauseAll = async () => {
-    const active = downloads.filter((d) =>
-      ["downloading", "queued", "probing"].includes(d.status)
-    );
-    for (const d of active) {
-      await api.pauseDownload(d.id).catch(() => {});
+    try {
+      const n = await api.pauseAllActive();
+      if (n > 0) notify(`Paused ${n} active download(s).`);
+    } catch (err) {
+      notify(`Pause all failed: ${String(err)}`);
     }
-    if (active.length > 0) notify(`Paused ${active.length} active download(s).`);
   };
 
   const handleStartAll = async () => {
-    const started = await api.startAllQueued().catch(() => 0);
-    if (started > 0) notify(`Resumed ${started} download(s).`);
+    try {
+      const started = await api.startAllQueued();
+      if (started > 0) notify(`Resumed ${started} download(s).`);
+    } catch (err) {
+      notify(`Resume all failed: ${String(err)}`);
+    }
+  };
+
+  const handleRetryAllFailed = async () => {
+    try {
+      const retried = await api.retryAllFailed();
+      if (retried > 0) notify(`Retrying ${retried} failed download(s).`);
+    } catch (err) {
+      notify(`Retry failed: ${String(err)}`);
+    }
+  };
+
+  const handleRequestDelete = (dl: DownloadRecord) => {
+    const isActive = ["downloading", "queued", "probing", "verifying"].includes(
+      dl.status
+    );
+    if ((engineInfo?.confirm_delete ?? true) || isActive) {
+      setDeleteWithFile(false);
+      setDeleteTarget(dl);
+    } else {
+      void api
+        .deleteDownload(dl.id, false)
+        .catch((err) => notify(`Delete failed: ${String(err)}`));
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    const removeFile = deleteWithFile;
+    setDeleteTarget(null);
+    try {
+      await api.deleteDownload(target.id, removeFile);
+      notify(
+        removeFile
+          ? `Deleted "${target.filename}" and its file from disk.`
+          : `Removed "${target.filename}" from list.`
+      );
+    } catch (err) {
+      notify(`Delete failed: ${String(err)}`);
+    }
+  };
+
+  const handleCancelShutdown = async () => {
+    try {
+      const updated = await api.cancelShutdown();
+      setEngineInfo(updated);
+      notify("Auto-shutdown disarmed.");
+    } catch (err) {
+      notify(`Failed to cancel shutdown: ${String(err)}`);
+    }
   };
 
   const handleClearCompleted = async () => {
@@ -727,7 +829,7 @@ export default function App() {
             </span>
           </div>
           <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-            v{engineInfo?.version ?? "0.8.0"}
+            v{engineInfo?.version ?? "0.9.2"}
           </span>
         </div>
 
@@ -833,16 +935,34 @@ export default function App() {
             </div>
           )}
           <div className="mt-2 flex items-center justify-between border-t border-[var(--border)] pt-2">
-            <span
-              className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]"
-              title="Browser extension companion bridge active"
-            >
+            <div className="flex items-center gap-2">
               <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: "var(--success)" }}
-              />
-              127.0.0.1:47892
-            </span>
+                className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-muted)]"
+                title={
+                  systemHealth.online
+                    ? "Companion bridge active & internet online"
+                    : "Internet appears offline — auto-reconnect watcher active"
+                }
+              >
+                <span
+                  className="h-1.5 w-1.5 rounded-full"
+                  style={{
+                    backgroundColor: systemHealth.online
+                      ? "var(--success)"
+                      : "var(--warn)",
+                  }}
+                />
+                {systemHealth.online ? "127.0.0.1:47892" : "Offline"}
+              </span>
+              {systemHealth.wake_lock_active && (
+                <span
+                  className="rounded border border-[var(--border)] bg-[var(--bg-surface)] px-1 text-[9px] font-medium text-[var(--text-secondary)]"
+                  title="Windows Wake-Lock active: PC will stay awake until downloads finish"
+                >
+                  Awake
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
@@ -923,6 +1043,17 @@ export default function App() {
               >
                 <Pause className="h-3.5 w-3.5" />
               </button>
+              {failedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void handleRetryAllFailed()}
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2 py-1 text-[11px] font-medium text-[var(--danger)] hover:opacity-90"
+                  title="Retry all failed downloads immediately"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry Failed ({failedCount})
+                </button>
+              )}
               {categoryCounts.completed > 0 && (
                 <button
                   type="button"
@@ -978,6 +1109,42 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {(!systemHealth.online || systemHealth.pending_auto_retries > 0) && (
+          <div className="flex items-center justify-between border-b border-[var(--warn-border)] bg-[var(--warn-soft)] px-4 py-1.5 text-xs text-[var(--warn)]">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <WifiOff className="h-3.5 w-3.5" />
+              {systemHealth.online
+                ? `Auto-reconnect watcher monitoring ${systemHealth.pending_auto_retries} failed download(s)...`
+                : `Connection lost — waiting to auto-resume ${systemHealth.pending_auto_retries} download(s) when internet returns.`}
+            </span>
+            {failedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleRetryAllFailed()}
+                className="rounded border border-[var(--warn-border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              >
+                Retry Now
+              </button>
+            )}
+          </div>
+        )}
+
+        {engineInfo?.shutdown_on_complete && (
+          <div className="flex items-center justify-between border-b border-[var(--danger-border)] bg-[var(--danger-soft)] px-4 py-1.5 text-xs text-[var(--danger)]">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <Power className="h-3.5 w-3.5" />
+              Auto-Shutdown armed: PC will shut down 60s after all queued downloads complete.
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleCancelShutdown()}
+              className="rounded border border-[var(--danger-border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            >
+              Disarm Shutdown
+            </button>
+          </div>
+        )}
 
         {toast && (
           <div className="flex items-center justify-between border-b border-[var(--accent-border)] bg-[var(--accent-soft)] px-4 py-1.5 text-xs text-[var(--accent)]">
@@ -1180,7 +1347,11 @@ export default function App() {
                                 )}
                                 <RowIconBtn
                                   onClick={() =>
-                                    void api.openFileInOs(dl.final_path)
+                                    void api
+                                      .openFileInOs(dl.final_path)
+                                      .catch((err) =>
+                                        notify(String(err))
+                                      )
                                   }
                                   title={t.actions.openFile}
                                 >
@@ -1188,7 +1359,11 @@ export default function App() {
                                 </RowIconBtn>
                                 <RowIconBtn
                                   onClick={() =>
-                                    void api.revealInExplorer(dl.final_path)
+                                    void api
+                                      .revealInExplorer(dl.final_path)
+                                      .catch((err) =>
+                                        notify(String(err))
+                                      )
                                   }
                                   title={t.actions.openFolder}
                                 >
@@ -1224,9 +1399,7 @@ export default function App() {
 
                             <RowIconBtn
                               danger
-                              onClick={() =>
-                                void api.deleteDownload(dl.id, false)
-                              }
+                              onClick={() => handleRequestDelete(dl)}
                               title={t.actions.delete}
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -1748,6 +1921,114 @@ export default function App() {
           onResetOptimal={handleResetOptimal}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "var(--backdrop)" }}
+        >
+          <div className="w-full max-w-md rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-5 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--danger-border)] bg-[var(--danger-soft)] text-[var(--danger)]">
+                <AlertTriangle className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Remove Download?
+                </h3>
+                <p className="mt-1 break-words text-xs text-[var(--text-secondary)]">
+                  <strong className="text-[var(--text-primary)]">
+                    {deleteTarget.filename}
+                  </strong>
+                  {["downloading", "queued", "probing", "verifying"].includes(
+                    deleteTarget.status
+                  )
+                    ? " is still active. Removing it will cancel the transfer immediately."
+                    : " will be removed from the Vayulyn list."}
+                </p>
+                <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                  <input
+                    type="checkbox"
+                    checked={deleteWithFile}
+                    onChange={(e) => setDeleteWithFile(e.target.checked)}
+                    className="accent-[var(--danger)]"
+                  />
+                  <span>Also delete downloaded / partial file from disk</span>
+                </label>
+              </div>
+            </div>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                {t.actions.cancel}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDelete()}
+                className="rounded-md px-3 py-1.5 text-xs font-medium text-white hover:opacity-90"
+                style={{ backgroundColor: "var(--danger)" }}
+              >
+                {deleteWithFile ? "Delete File & Entry" : "Remove Entry"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {closeConfirmCount !== null && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "var(--backdrop)" }}
+        >
+          <div className="w-full max-w-md rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-5 shadow-xl">
+            <div className="flex items-start gap-3">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] text-[var(--warn)]">
+                <AlertTriangle className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  {closeConfirmCount} Active Download(s) Running
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--text-secondary)]">
+                  Do you want to minimize Vayulyn to the System Tray so downloads keep running, or pause all transfers and quit safely?
+                </p>
+              </div>
+            </div>
+            <div className="mt-4 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCloseConfirmCount(null)}
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                {t.actions.cancel}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCloseConfirmCount(null);
+                  void api.hideToTray();
+                }}
+                className="rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] hover:opacity-90"
+              >
+                Minimize to Tray
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCloseConfirmCount(null);
+                  void api.safeQuitApp();
+                }}
+                className="rounded-md bg-[var(--btn-primary-bg)] px-3 py-1.5 text-xs font-medium text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)]"
+              >
+                Pause All &amp; Quit
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

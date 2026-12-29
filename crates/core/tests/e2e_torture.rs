@@ -817,7 +817,7 @@ async fn e2e_hoster_landing_page_batch_resolves_and_respects_dynamic_concurrency
     ];
 
     let verified = vayulyn_core::batch::verify_batch_urls(
-        engine.http_client(),
+        &engine.http_client(),
         &urls,
         &std::collections::BTreeMap::new(),
         4,
@@ -867,6 +867,311 @@ async fn e2e_hoster_landing_page_batch_resolves_and_respects_dynamic_concurrency
         .await
         .expect("queue skip");
     assert_eq!(skipped.status, DownloadStatus::Completed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+async fn read_req_header(socket: &mut tokio::net::TcpStream) -> Option<(String, String, String)> {
+    let mut buf = vec![0u8; 8192];
+    let n = socket.read(&mut buf).await.ok()?;
+    if n == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+    let first = text.lines().next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    Some((method, path, text))
+}
+
+fn parse_range_header(raw_req: &str, total: usize) -> Option<(usize, usize)> {
+    for line in raw_req.lines() {
+        if line.to_ascii_lowercase().starts_with("range:") {
+            let val = line.split_once(':')?.1.trim();
+            if let Some(spec) = val.strip_prefix("bytes=") {
+                let (s_str, e_str) = spec.split_once('-')?;
+                let start = s_str.trim().parse::<usize>().ok()?;
+                let end = if e_str.trim().is_empty() {
+                    total.saturating_sub(1)
+                } else {
+                    e_str
+                        .trim()
+                        .parse::<usize>()
+                        .ok()?
+                        .min(total.saturating_sub(1))
+                };
+                if start <= end && start < total {
+                    return Some((start, end));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn e2e_missing_part_file_on_resume_self_heals_cleanly() {
+    let payload = deterministic_payload(256 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/selfheal.bin");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, _path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if let Some((start, end)) = parse_range_header(&headers, total) {
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(slice).await;
+                    }
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(&data).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("self_heal_part");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let mut req = DownloadRequest::new(&url);
+    req.max_connections = Some(2);
+    let rec = engine.add_download(req).await.expect("add download");
+
+    // Seed fake stale segment checkpoints referencing a missing `.vayulyn.part` file.
+    let stale_seg = vayulyn_core::Segment {
+        id: 0,
+        start: 0,
+        end: (total as u64) - 1,
+        downloaded: 64 * 1024,
+        in_flight: 0,
+        status: vayulyn_core::SegmentStatus::Pending,
+    };
+    let store = vayulyn_core::StateStore::open(&engine.config().database_path).expect("store");
+    store
+        .save_segments(&rec.id, &[stale_seg], 64 * 1024)
+        .expect("save stale segment");
+    assert!(!rec.part_path.exists());
+
+    // Engine must self-heal, discard stale checkpoints, re-download cleanly, and match SHA-256.
+    let done = engine.start_and_wait(&rec.id).await.expect("self-heal ok");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_runtime_config_hot_reload_updates_settings_without_restart() {
+    let (dir, cfg) = temp_workspace("hot_reload");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    // Invalid proxy URL must be rejected cleanly without mutating live config.
+    let bad = engine.update_runtime_config(|c| {
+        c.proxy_url = Some("ftp://bad-proxy:21".to_string());
+        c.max_concurrent_downloads = 9;
+    });
+    assert!(bad.is_err());
+    assert_eq!(engine.max_concurrent_downloads(), 3);
+    assert!(engine.config().proxy_url.is_none());
+
+    // Valid hot-reload updates concurrency, retries, timeouts, and speed limit live.
+    engine
+        .update_runtime_config(|c| {
+            c.max_concurrent_downloads = 7;
+            c.max_retries_per_segment = 12;
+            c.read_timeout_secs = 45;
+            c.global_speed_limit_bps = Some(512 * 1024);
+            c.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+        })
+        .expect("valid hot-reload");
+
+    assert_eq!(engine.max_concurrent_downloads(), 7);
+    let snap = engine.config();
+    assert_eq!(snap.max_retries_per_segment, 12);
+    assert_eq!(snap.read_timeout_secs, 45);
+    assert_eq!(snap.global_speed_limit_bps, Some(512 * 1024));
+    assert_eq!(snap.proxy_url.as_deref(), Some("socks5://127.0.0.1:1080"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_stall_watchdog_recovers_from_hung_server_stream() {
+    let payload = deterministic_payload(128 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/stall.bin");
+    let get_count = Arc::new(AtomicUsize::new(0));
+    let get_count_srv = Arc::clone(&get_count);
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            let get_count_srv = Arc::clone(&get_count_srv);
+            tokio::spawn(async move {
+                let Some((method, _path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let n = get_count_srv.fetch_add(1, Ordering::SeqCst);
+                if let Some((start, end)) = parse_range_header(&headers, total) {
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if n == 0 {
+                        // First data transfer hangs silently after sending half the slice.
+                        let _ = socket.write_all(&slice[..slice.len() / 2]).await;
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return;
+                    }
+                    let _ = socket.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let (dir, mut cfg) = temp_workspace("stall_watchdog");
+    cfg.read_timeout_secs = 2;
+    cfg.max_retries_per_segment = 4;
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let mut req = DownloadRequest::new(&url);
+    req.max_connections = Some(1);
+    let done = engine
+        .download_now(req)
+        .await
+        .expect("should recover from hung stream");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert!(
+        get_count.load(Ordering::SeqCst) >= 2,
+        "stall watchdog should have retried after hung response"
+    );
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_pause_all_checkpoints_all_active_downloads_cleanly() {
+    let total = 2 * 1024 * 1024usize;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url1 = format!("http://{addr}/slow1.bin");
+    let url2 = format!("http://{addr}/slow2.bin");
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Some((method, _path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let (start, end) = parse_range_header(&headers, total).unwrap_or((0, total - 1));
+                let len = end - start + 1;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                let chunk = vec![0xABu8; 32 * 1024];
+                let mut sent = 0usize;
+                while sent < len {
+                    let to_send = chunk.len().min(len - sent);
+                    if socket.write_all(&chunk[..to_send]).await.is_err() {
+                        break;
+                    }
+                    sent += to_send;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("pause_all");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let r1 = engine
+        .add_download(DownloadRequest::new(&url1))
+        .await
+        .expect("add 1");
+    let r2 = engine
+        .add_download(DownloadRequest::new(&url2))
+        .await
+        .expect("add 2");
+
+    engine.start_background(&r1.id).expect("start 1");
+    engine.start_background(&r2.id).expect("start 2");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(engine.active_count().await >= 2);
+    let paused = engine.pause_all().await;
+    assert!(paused >= 2);
+    assert_eq!(engine.active_count().await, 0);
+
+    let s1 = engine
+        .get_download(&r1.id)
+        .expect("get 1")
+        .expect("exists 1");
+    let s2 = engine
+        .get_download(&r2.id)
+        .expect("get 2")
+        .expect("exists 2");
+    assert_eq!(s1.status, DownloadStatus::Paused);
+    assert_eq!(s2.status, DownloadStatus::Paused);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-29
+
+### Added (Absolute Resilience Pack, System Tray Lifecycle & Human-Error Protection)
+- **System Tray Close Lifecycle & Single-Instance Guard (`apps/desktop/src-tauri/src/lib.rs`, `companion.rs`):**
+  - Clicking **X** now minimizes Vayulyn cleanly to the **System Tray** by default (`close_to_tray = true`) so active downloads continue uninterrupted, with a live toast confirmation.
+  - When `close_to_tray` is disabled and downloads are active, a **Safe Close Confirmation Dialog** lets you choose between *Minimize to Tray*, *Pause All & Quit Safely*, or *Cancel*.
+  - Added single-instance focus via `POST /api/v1/focus` so launching Vayulyn while minimized to tray focuses the running window instead of spawning a second conflicting process.
+  - Expanded System Tray menu with **Show Vayulyn**, **Resume All Queued**, **Pause All Active**, and **Quit Vayulyn (Safe Exit)**.
+- **Network Auto-Reconnect Watcher & Windows Wake-Lock (`hooks.rs`, `error.rs`, `lib.rs`):**
+  - Added `is_transient_error_message` classifier + `check_internet_connectivity` probe and a background reconnect watcher that automatically resumes failed transient network downloads once connectivity returns (up to configurable `max_auto_reconnect_cycles`).
+  - Added 100% safe-Rust `WakeLockGuard` (`SetThreadExecutionState`) that keeps Windows awake while downloads are active (with idle grace release and live **Awake** indicator in sidebar).
+- **Pre-Flight Disk Space Guard, Writable Check & Antivirus-Safe Finalize (`io.rs`, `engine.rs`):**
+  - Added `query_disk_space`, `ensure_writable_directory`, and `check_disk_space_for_file` (with 16 MiB safety margin) preventing mid-transfer disk-full failures.
+  - Added retry backoff in `finalize_part_file` for transient Windows Defender/antivirus sharing violations (OS errors `5`/`32`/`33`) and copy+remove fallback on cross-device moves (`EXDEV`).
+  - Added live free-disk indicator & low-space warning in `AddDownloadModal` (Direct & Batch tabs).
+- **Stall Watchdog, Self-Healing Resume & Hot-Reloadable Config (`engine.rs`, `config.rs`):**
+  - Added per-segment and single-stream zero-byte timeout & zombie trickle watchdog (`< 1 KiB/s` window, safely bypassed when user sets a low speed cap).
+  - Self-heals stale SQLite segment checkpoints when a `.vayulyn.part` file is deleted externally.
+  - Added `validate_proxy_url` and atomic `DownloadEngine::update_runtime_config` so proxy, timeout, retry, concurrency, and speed limit changes hot-reload immediately without restarting.
+  - Added `pause_all`, `retry_all_failed`, `find_active_duplicate`, and SQLite persistence for `yt-dlp` media jobs.
+- **Human-Error Protection Guards (`App.tsx`, `AddDownloadModal.tsx`, `SettingsModal.tsx`):**
+  - Added URL cleaner/validator, duplicate URL warning with explicit *Download Anyway* override, double-submit locks across all tabs, safe delete confirmation dialog (defaulting *Also delete file* to unchecked), offline & armed auto-shutdown banners with 1-click *Disarm Shutdown*, automatic shutdown disarm on app restart, and toolbar **Retry Failed (N)** button.
+
 ## [0.9.1] - 2026-12-29
 
 ### Fixed (Blank White Screen Crash & File-Hoster HTTP 403 Resolution)

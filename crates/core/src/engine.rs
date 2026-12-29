@@ -17,9 +17,12 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::checksum::verify_file_checksum;
-use crate::config::{DownloadRequest, DuplicatePolicy, EngineConfig};
+use crate::config::{validate_proxy_url, DownloadRequest, DuplicatePolicy, EngineConfig};
 use crate::error::{Result, VayulynError};
-use crate::io::{finalize_part_file, part_file_path, PartFileWriter};
+use crate::io::{
+    check_disk_space_for_file, ensure_writable_directory, finalize_part_file, part_file_path,
+    PartFileWriter,
+};
 use crate::probe::{build_header_map, probe_url, ProbeMetadata};
 use crate::resolver::{extract_fragment_filename, is_html_content_type, resolve_direct_download};
 use crate::sanitizer::sanitize_filename;
@@ -152,11 +155,33 @@ impl ConcurrencyGate {
     }
 }
 
+/// Builds a configured `reqwest::Client` after validating any explicit proxy URL.
+fn build_http_client(config: &EngineConfig) -> Result<Client> {
+    if let Some(ref proxy_raw) = config.proxy_url {
+        validate_proxy_url(proxy_raw)?;
+    }
+    let mut builder = Client::builder()
+        .user_agent(&config.user_agent)
+        .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
+        .read_timeout(Duration::from_secs(config.read_timeout_secs))
+        .pool_max_idle_per_host(32)
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(ref proxy_raw) = config.proxy_url {
+        if !proxy_raw.trim().is_empty() {
+            let proxy = reqwest::Proxy::all(proxy_raw.trim())?;
+            builder = builder.proxy(proxy);
+        }
+    } else if !config.use_system_proxy {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
 /// Core orchestrator managing download lifecycles, concurrency, persistence, and events.
 #[derive(Clone)]
 pub struct DownloadEngine {
-    config: Arc<EngineConfig>,
-    client: Client,
+    config: Arc<std::sync::RwLock<EngineConfig>>,
+    client: Arc<std::sync::RwLock<Client>>,
     store: StateStore,
     global_limiter: Arc<SpeedLimiter>,
     concurrency_gate: Arc<ConcurrencyGate>,
@@ -169,21 +194,7 @@ impl DownloadEngine {
     /// Initializes the download engine, opens the SQLite WAL store, and recovers any
     /// downloads interrupted by a previous crash.
     pub fn new(config: EngineConfig) -> Result<Self> {
-        let mut builder = Client::builder()
-            .user_agent(&config.user_agent)
-            .connect_timeout(Duration::from_secs(config.connect_timeout_secs))
-            .read_timeout(Duration::from_secs(config.read_timeout_secs))
-            .pool_max_idle_per_host(32)
-            .redirect(reqwest::redirect::Policy::limited(10));
-        if let Some(ref proxy_raw) = config.proxy_url {
-            if !proxy_raw.trim().is_empty() {
-                let proxy = reqwest::Proxy::all(proxy_raw.trim())?;
-                builder = builder.proxy(proxy);
-            }
-        } else if !config.use_system_proxy {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build()?;
+        let client = build_http_client(&config)?;
 
         let store = StateStore::open(&config.database_path)?;
         let _ = store.recover_interrupted()?;
@@ -193,8 +204,8 @@ impl DownloadEngine {
         let (events_tx, _) = broadcast::channel(512);
 
         Ok(Self {
-            config: Arc::new(config),
-            client,
+            config: Arc::new(std::sync::RwLock::new(config)),
+            client: Arc::new(std::sync::RwLock::new(client)),
             store,
             global_limiter,
             concurrency_gate,
@@ -210,26 +221,80 @@ impl DownloadEngine {
         self.events_tx.subscribe()
     }
 
-    /// Returns engine configuration.
+    /// Returns a cloned snapshot of the current live engine configuration.
     #[must_use]
-    pub fn config(&self) -> &EngineConfig {
-        &self.config
+    pub fn config(&self) -> EngineConfig {
+        self.config
+            .read()
+            .map_or_else(|_| EngineConfig::default(), |g| g.clone())
     }
 
-    /// Returns the shared HTTP client configured with engine TLS, timeouts, and proxy settings.
+    /// Returns a cloned handle to the shared HTTP client (cheap `Arc` clone).
     #[must_use]
-    pub fn http_client(&self) -> &Client {
-        &self.client
+    pub fn http_client(&self) -> Client {
+        self.client
+            .read()
+            .map_or_else(|_| Client::new(), |g| g.clone())
+    }
+
+    /// Atomically updates runtime configuration and hot-reloads the HTTP client
+    /// (proxy, timeouts, User-Agent), speed limiter, and concurrency gate without restart.
+    pub fn update_runtime_config(&self, updater: impl FnOnce(&mut EngineConfig)) -> Result<()> {
+        let mut next = self.config();
+        let old_proxy = next.proxy_url.clone();
+        let old_use_sys = next.use_system_proxy;
+        let old_connect = next.connect_timeout_secs;
+        let old_read = next.read_timeout_secs;
+        let old_ua = next.user_agent.clone();
+
+        updater(&mut next);
+
+        if let Some(ref proxy_raw) = next.proxy_url {
+            validate_proxy_url(proxy_raw)?;
+        }
+
+        let needs_client_rebuild = old_proxy != next.proxy_url
+            || old_use_sys != next.use_system_proxy
+            || old_connect != next.connect_timeout_secs
+            || old_read != next.read_timeout_secs
+            || old_ua != next.user_agent;
+
+        let new_client = if needs_client_rebuild {
+            Some(build_http_client(&next)?)
+        } else {
+            None
+        };
+
+        self.global_limiter.set_limit(next.global_speed_limit_bps);
+        self.concurrency_gate
+            .set_limit(next.max_concurrent_downloads);
+
+        if let Some(client) = new_client {
+            if let Ok(mut guard) = self.client.write() {
+                *guard = client;
+            }
+        }
+        if let Ok(mut guard) = self.config.write() {
+            *guard = next;
+        }
+        Ok(())
     }
 
     /// Updates the global speed limit at runtime (`None` = unlimited).
     pub fn set_global_speed_limit(&self, limit_bps: Option<u64>) {
         self.global_limiter.set_limit(limit_bps);
+        if let Ok(mut guard) = self.config.write() {
+            guard.global_speed_limit_bps = limit_bps;
+        }
     }
 
     /// Updates the maximum number of concurrent active downloads immediately at runtime (`1..=16`).
     pub fn set_max_concurrent_downloads(&self, limit: usize) {
-        self.concurrency_gate.set_limit(limit);
+        let clamped = limit.clamp(1, 16);
+        self.concurrency_gate.set_limit(clamped);
+        if let Ok(mut guard) = self.config.write() {
+            guard.max_concurrent_downloads = clamped;
+        }
     }
 
     /// Returns the current live maximum concurrent downloads limit.
@@ -238,13 +303,64 @@ impl DownloadEngine {
         self.concurrency_gate.limit()
     }
 
+    /// Returns the number of currently tracked active/waiting downloads in memory.
+    pub async fn active_count(&self) -> usize {
+        self.controls.lock().await.len()
+    }
+
+    /// Signals every active/queued download to pause and waits briefly (up to 4s) for
+    /// workers to checkpoint segments to SQLite WAL and flush `.vayulyn.part` files.
+    pub async fn pause_all(&self) -> usize {
+        let count = {
+            let map = self.controls.lock().await;
+            for tx in map.values() {
+                let _ = tx.send(ControlSignal::Pause);
+            }
+            map.len()
+        };
+        if count > 0 {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if self.controls.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        count
+    }
+
+    /// Checks whether a non-failed download with the same normalized URL already exists.
+    pub fn find_active_duplicate(&self, url: &str) -> Result<Option<DownloadRecord>> {
+        let normalized = url.trim();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let list = self.store.list_downloads()?;
+        Ok(list.into_iter().find(|rec| {
+            rec.status != DownloadStatus::Failed
+                && (rec.url.trim() == normalized || rec.final_url.trim() == normalized)
+        }))
+    }
+
+    /// Persists an externally managed download record (e.g., `yt-dlp` media job) in SQLite.
+    pub fn upsert_external_record(&self, rec: &DownloadRecord) -> Result<()> {
+        self.store.upsert_download(rec)
+    }
+
+    /// Removes a record from SQLite without touching files on disk.
+    pub fn delete_record_only(&self, download_id: &str) -> Result<()> {
+        self.store.delete_download(download_id)
+    }
+
     /// Probes a URL without adding it to the download queue.
     pub async fn probe(
         &self,
         url: &str,
         headers: &BTreeMap<String, String>,
     ) -> Result<ProbeMetadata> {
-        probe_url(&self.client, url, headers).await
+        let client = self.http_client();
+        probe_url(&client, url, headers).await
     }
 
     /// Lists all persisted downloads ordered newest-first.
@@ -265,12 +381,14 @@ impl DownloadEngine {
     /// Probes (and resolves if a file-hoster landing page) the URL, persists a new download record,
     /// and returns it (status `Queued`).
     pub async fn add_download(&self, req: DownloadRequest) -> Result<DownloadRecord> {
-        let resolved = resolve_direct_download(&self.client, &req.url, &req.headers).await?;
+        let cfg = self.config();
+        let client = self.http_client();
+        let resolved = resolve_direct_download(&client, &req.url, &req.headers).await?;
         let meta = resolved.metadata;
         let id = Uuid::new_v4().to_string();
         let save_dir = req
             .save_dir
-            .unwrap_or_else(|| self.config.default_download_dir.clone());
+            .unwrap_or_else(|| cfg.default_download_dir.clone());
         let filename = req
             .filename
             .as_deref()
@@ -309,7 +427,7 @@ impl DownloadEngine {
             headers: merged_headers,
             max_connections: req
                 .max_connections
-                .unwrap_or(self.config.default_max_connections)
+                .unwrap_or(cfg.default_max_connections)
                 .max(1),
             speed_limit_bps: req.speed_limit_bps,
             expected_checksum: req.expected_checksum,
@@ -337,10 +455,11 @@ impl DownloadEngine {
         supports_range: bool,
         duplicate_policy: DuplicatePolicy,
     ) -> Result<DownloadRecord> {
+        let cfg = self.config();
         let id = Uuid::new_v4().to_string();
         let save_dir = req
             .save_dir
-            .unwrap_or_else(|| self.config.default_download_dir.clone());
+            .unwrap_or_else(|| cfg.default_download_dir.clone());
         let filename = req
             .filename
             .as_deref()
@@ -384,7 +503,7 @@ impl DownloadEngine {
             headers: req.headers,
             max_connections: req
                 .max_connections
-                .unwrap_or(self.config.default_max_connections)
+                .unwrap_or(cfg.default_max_connections)
                 .max(1),
             speed_limit_bps: req.speed_limit_bps,
             expected_checksum: req.expected_checksum,
@@ -566,9 +685,19 @@ impl DownloadEngine {
             policies.get(&rec.id).copied().unwrap_or_default()
         };
 
+        let client = self.http_client();
+        let cfg = self.config();
+
         // Re-validate metadata before resuming partially downloaded files, OR perform
         // Just-In-Time direct link resolution for lazy-queued / file-hoster landing URLs.
-        let saved_segments = self.store.load_segments(&rec.id)?;
+        let mut saved_segments = self.store.load_segments(&rec.id)?;
+        // Self-heal if user/cleaner deleted the `.vayulyn.part` file externally while SQLite
+        // still holds old segment checkpoints.
+        if !saved_segments.is_empty() && !rec.part_path.exists() {
+            saved_segments.clear();
+            rec.downloaded_bytes = 0;
+            let _ = self.store.save_segments(&rec.id, &[], 0);
+        }
         let is_resuming = !saved_segments.is_empty() && rec.part_path.exists();
         let needs_jit_resolve = !is_resuming
             && (rec.final_url.is_empty()
@@ -583,7 +712,7 @@ impl DownloadEngine {
             self.store.upsert_download(rec)?;
             self.emit_state(rec);
 
-            let resolved = resolve_direct_download(&self.client, &rec.url, &rec.headers).await?;
+            let resolved = resolve_direct_download(&client, &rec.url, &rec.headers).await?;
             rec.final_url = resolved.direct_url;
             rec.total_size = resolved.metadata.content_length;
             rec.supports_range = resolved.metadata.supports_range;
@@ -636,12 +765,19 @@ impl DownloadEngine {
             self.store.upsert_download(rec)?;
             self.emit_state(rec);
 
-            let resolved = resolve_direct_download(&self.client, &rec.url, &rec.headers).await?;
+            let resolved = resolve_direct_download(&client, &rec.url, &rec.headers).await?;
             validate_resume_consistency(rec, &resolved.metadata)?;
             rec.final_url = resolved.direct_url;
             for (k, v) in resolved.extra_headers {
                 rec.headers.entry(k).or_insert(v);
             }
+        }
+
+        // Pre-flight destination writability & free disk space checks (prevents mid-transfer surprises).
+        ensure_writable_directory(&rec.save_dir)?;
+        if let Some(total_size) = rec.total_size.filter(|&s| s > 0) {
+            let existing_len = std::fs::metadata(&rec.part_path).map_or(0, |m| m.len());
+            check_disk_space_for_file(&rec.save_dir, total_size, existing_len)?;
         }
 
         rec.status = DownloadStatus::Downloading;
@@ -651,6 +787,15 @@ impl DownloadEngine {
         self.emit_state(rec);
 
         let per_dl_limiter = Arc::new(SpeedLimiter::new(rec.speed_limit_bps));
+        let is_low_speed_throttled = {
+            let effective_cap = match (cfg.global_speed_limit_bps, rec.speed_limit_bps) {
+                (Some(g), Some(p)) => Some(g.min(p)),
+                (Some(g), None) => Some(g),
+                (None, Some(p)) => Some(p),
+                (None, None) => None,
+            };
+            effective_cap.is_some_and(|cap| cap < 16_384 * (rec.max_connections.max(1) as u64))
+        };
 
         // Execute transfer; if a temporary resolved hoster token expires mid-transfer (403/410),
         // automatically re-resolve a fresh direct URL from the landing page once and resume cleanly!
@@ -669,6 +814,8 @@ impl DownloadEngine {
                         current_segments,
                         Arc::clone(&per_dl_limiter),
                         ctrl_rx.clone(),
+                        &cfg,
+                        is_low_speed_throttled,
                     )
                     .await
                 } else {
@@ -676,12 +823,20 @@ impl DownloadEngine {
                         rec,
                         Arc::clone(&per_dl_limiter),
                         ctrl_rx.clone(),
+                        &cfg,
+                        is_low_speed_throttled,
                     )
                     .await
                 }
             } else {
-                self.run_single_stream_download(rec, Arc::clone(&per_dl_limiter), ctrl_rx.clone())
-                    .await
+                self.run_single_stream_download(
+                    rec,
+                    Arc::clone(&per_dl_limiter),
+                    ctrl_rx.clone(),
+                    &cfg,
+                    is_low_speed_throttled,
+                )
+                .await
             };
 
             match transfer_res {
@@ -690,7 +845,7 @@ impl DownloadEngine {
                     if attempt == 0 && (rec.url != rec.final_url || rec.url.contains('#')) =>
                 {
                     if let Ok(fresh) =
-                        resolve_direct_download(&self.client, &rec.url, &rec.headers).await
+                        resolve_direct_download(&client, &rec.url, &rec.headers).await
                     {
                         rec.final_url = fresh.direct_url;
                         for (k, v) in fresh.extra_headers {
@@ -739,7 +894,7 @@ impl DownloadEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_segmented_download(
         &self,
         rec: &mut DownloadRecord,
@@ -747,14 +902,17 @@ impl DownloadEngine {
         saved_segments: Vec<Segment>,
         per_dl_limiter: Arc<SpeedLimiter>,
         ctrl_rx: watch::Receiver<ControlSignal>,
+        cfg: &EngineConfig,
+        is_low_speed_throttled: bool,
     ) -> Result<()> {
+        let client = self.http_client();
         let preallocate = !rec.part_path.exists();
         let writer = PartFileWriter::open(&rec.part_path, Some(total_size), preallocate)?;
 
         let planner = if !saved_segments.is_empty() && !preallocate {
-            SegmentPlanner::from_saved(total_size, self.config.min_split_bytes, saved_segments)
+            SegmentPlanner::from_saved(total_size, cfg.min_split_bytes, saved_segments)
         } else {
-            SegmentPlanner::new(total_size, self.config.min_split_bytes)
+            SegmentPlanner::new(total_size, cfg.min_split_bytes)
         }
         .ok_or_else(|| VayulynError::Io(std::io::Error::other("empty segment planner")))?;
 
@@ -819,7 +977,7 @@ impl DownloadEngine {
                 };
 
                 let ctx = SegmentWorkerCtx {
-                    client: self.client.clone(),
+                    client: client.clone(),
                     url: Arc::clone(&url),
                     headers: Arc::clone(&base_headers),
                     planner: Arc::clone(&planner),
@@ -829,7 +987,9 @@ impl DownloadEngine {
                     aimd: Arc::clone(&aimd),
                     bytes_counter: Arc::clone(&bytes_since_tick),
                     ctrl_rx: ctrl_rx.clone(),
-                    max_retries: self.config.max_retries_per_segment,
+                    max_retries: cfg.max_retries_per_segment,
+                    read_timeout_secs: cfg.read_timeout_secs.max(1),
+                    is_low_speed_throttled,
                 };
 
                 workers.spawn(async move {
@@ -952,15 +1112,20 @@ impl DownloadEngine {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn run_single_stream_download(
         &self,
         rec: &mut DownloadRecord,
         per_dl_limiter: Arc<SpeedLimiter>,
         ctrl_rx: watch::Receiver<ControlSignal>,
+        cfg: &EngineConfig,
+        is_low_speed_throttled: bool,
     ) -> Result<()> {
+        let client = self.http_client();
         let headers = build_header_map(&rec.headers);
-        let max_attempts = self.config.max_retries_per_segment.max(1);
+        let max_attempts = cfg.max_retries_per_segment.max(1);
+        let stall_timeout = Duration::from_secs(cfg.read_timeout_secs.max(1));
+        let trickle_window = Duration::from_secs(cfg.read_timeout_secs.max(10));
 
         for attempt in 0..=max_attempts {
             if *ctrl_rx.borrow() == ControlSignal::Pause {
@@ -973,8 +1138,7 @@ impl DownloadEngine {
             let writer = PartFileWriter::open(&rec.part_path, None, false)?;
             writer.set_len(0).await?;
 
-            let resp_res = self
-                .client
+            let resp_res = client
                 .get(&rec.final_url)
                 .headers(headers.clone())
                 .send()
@@ -1030,15 +1194,29 @@ impl DownloadEngine {
             let mut peak_speed_bps = 0u64;
             let mut last_tick = Instant::now();
             let mut window_bytes = 0u64;
+            let mut stall_window_start = Instant::now();
+            let mut stall_window_bytes = 0u64;
             let mut stream_err: Option<String> = None;
 
-            while let Some(chunk_res) = stream.next().await {
+            loop {
                 if *ctrl_rx.borrow() == ControlSignal::Pause {
                     return Err(VayulynError::Paused);
                 }
                 if *ctrl_rx.borrow() == ControlSignal::Cancel {
                     return Err(VayulynError::Cancelled);
                 }
+
+                let next_chunk = tokio::time::timeout(stall_timeout, stream.next()).await;
+                let Ok(opt_chunk) = next_chunk else {
+                    stream_err = Some(format!(
+                        "connection stalled (no data for {}s)",
+                        stall_timeout.as_secs()
+                    ));
+                    break;
+                };
+                let Some(chunk_res) = opt_chunk else {
+                    break;
+                };
 
                 let chunk = match chunk_res {
                     Ok(c) => c,
@@ -1055,6 +1233,19 @@ impl DownloadEngine {
                 writer.write_all_at(offset, chunk.to_vec()).await?;
                 offset += len;
                 window_bytes += len;
+                stall_window_bytes += len;
+
+                if !is_low_speed_throttled && stall_window_start.elapsed() >= trickle_window {
+                    let secs = stall_window_start.elapsed().as_secs().max(1);
+                    if stall_window_bytes / secs < 1024 {
+                        stream_err = Some(format!(
+                            "connection stalled (average speed < 1 KiB/s over {secs}s)"
+                        ));
+                        break;
+                    }
+                    stall_window_start = Instant::now();
+                    stall_window_bytes = 0;
+                }
 
                 if last_tick.elapsed() >= Duration::from_millis(250) {
                     let elapsed_ms = last_tick.elapsed().as_millis().max(1);
@@ -1132,6 +1323,8 @@ struct SegmentWorkerCtx {
     bytes_counter: Arc<AtomicU64>,
     ctrl_rx: watch::Receiver<ControlSignal>,
     max_retries: u32,
+    read_timeout_secs: u64,
+    is_low_speed_throttled: bool,
 }
 
 /// 256 KiB per-worker write-coalescing buffer drastically cuts OS write syscalls & threadpool hops.
@@ -1237,8 +1430,12 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
         let mut stream = resp.bytes_stream();
         let mut transient_err: Option<String> = None;
         let mut write_buf: Vec<u8> = Vec::with_capacity(WRITE_COALESCE_BYTES + 64 * 1024);
+        let stall_timeout = Duration::from_secs(ctx.read_timeout_secs.max(1));
+        let trickle_window = Duration::from_secs(ctx.read_timeout_secs.max(10));
+        let mut stall_window_start = Instant::now();
+        let mut stall_window_bytes = 0u64;
 
-        while let Some(chunk_res) = stream.next().await {
+        loop {
             if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
                 // Flush any buffered bytes cleanly before pausing so zero downloaded data is wasted.
                 if !write_buf.is_empty() {
@@ -1250,6 +1447,18 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
                     VayulynError::Cancelled
                 });
             }
+
+            let next_chunk = tokio::time::timeout(stall_timeout, stream.next()).await;
+            let Ok(opt_chunk) = next_chunk else {
+                transient_err = Some(format!(
+                    "connection stalled (no data for {}s)",
+                    stall_timeout.as_secs()
+                ));
+                break;
+            };
+            let Some(chunk_res) = opt_chunk else {
+                break;
+            };
 
             let chunk = match chunk_res {
                 Ok(c) => c,
@@ -1266,6 +1475,19 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
             ctx.global_limiter.acquire(chunk.len()).await;
             ctx.per_dl_limiter.acquire(chunk.len()).await;
             write_buf.extend_from_slice(&chunk);
+            stall_window_bytes += chunk.len() as u64;
+
+            if !ctx.is_low_speed_throttled && stall_window_start.elapsed() >= trickle_window {
+                let secs = stall_window_start.elapsed().as_secs().max(1);
+                if stall_window_bytes / secs < 1024 {
+                    transient_err = Some(format!(
+                        "connection stalled (average speed < 1 KiB/s over {secs}s)"
+                    ));
+                    break;
+                }
+                stall_window_start = Instant::now();
+                stall_window_bytes = 0;
+            }
 
             // Check if buffer reached 256 KiB threshold or covers remaining segment bytes.
             let should_flush = if write_buf.len() >= WRITE_COALESCE_BYTES {
