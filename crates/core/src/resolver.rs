@@ -307,6 +307,20 @@ pub async fn resolve_direct_download(
             reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
         );
     }
+    headers
+        .entry(reqwest::header::HeaderName::from_static("sec-fetch-dest"))
+        .or_insert_with(|| reqwest::header::HeaderValue::from_static("document"));
+    headers
+        .entry(reqwest::header::HeaderName::from_static("sec-fetch-mode"))
+        .or_insert_with(|| reqwest::header::HeaderValue::from_static("navigate"));
+    headers
+        .entry(reqwest::header::HeaderName::from_static("sec-fetch-site"))
+        .or_insert_with(|| reqwest::header::HeaderValue::from_static("none"));
+    headers
+        .entry(reqwest::header::HeaderName::from_static(
+            "upgrade-insecure-requests",
+        ))
+        .or_insert_with(|| reqwest::header::HeaderValue::from_static("1"));
 
     let resp = client
         .get(&clean_request_url)

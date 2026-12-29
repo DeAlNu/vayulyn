@@ -7,14 +7,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
-use reqwest::header::{HeaderValue, RANGE, RETRY_AFTER};
+use reqwest::header::{HeaderValue, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
+
+use crate::batch::{verify_batch_urls_with_headers, VerifiedLink};
 
 use crate::checksum::verify_file_checksum;
 use crate::config::{validate_proxy_url, DownloadRequest, DuplicatePolicy, EngineConfig};
@@ -177,6 +179,63 @@ fn build_http_client(config: &EngineConfig) -> Result<Client> {
     Ok(builder.build()?)
 }
 
+/// User-synced browser session headers (`Cookie`, `User-Agent`, `Referer`, `Authorization`)
+/// scoped to a host (and inherited automatically by subdomains like `dl1.host.co`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DomainSession {
+    pub host: String,
+    pub headers: BTreeMap<String, String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn normalize_session_host(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let host_only = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        url::Url::parse(&trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    host_only
+        .strip_prefix("www.")
+        .unwrap_or(&host_only)
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn filter_session_headers(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    raw.into_iter()
+        .filter(|(k, v)| {
+            !v.trim().is_empty()
+                && matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "cookie" | "user-agent" | "referer" | "authorization" | "origin"
+                )
+        })
+        .collect()
+}
+
+fn expects_html_file(filename: &str) -> bool {
+    std::path::Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "html" | "htm" | "xhtml" | "mhtml"
+            )
+        })
+}
+
+fn parse_content_range_start(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let range_part = rest.split('/').next()?.trim();
+    let start_str = range_part.split('-').next()?.trim();
+    start_str.parse::<u64>().ok()
+}
+
 /// Core orchestrator managing download lifecycles, concurrency, persistence, and events.
 #[derive(Clone)]
 pub struct DownloadEngine {
@@ -185,6 +244,7 @@ pub struct DownloadEngine {
     store: StateStore,
     global_limiter: Arc<SpeedLimiter>,
     concurrency_gate: Arc<ConcurrencyGate>,
+    domain_sessions: Arc<std::sync::RwLock<HashMap<String, DomainSession>>>,
     duplicate_policies: Arc<Mutex<HashMap<String, DuplicatePolicy>>>,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
     events_tx: broadcast::Sender<DownloadEvent>,
@@ -209,10 +269,116 @@ impl DownloadEngine {
             store,
             global_limiter,
             concurrency_gate,
+            domain_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             duplicate_policies: Arc::new(Mutex::new(HashMap::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
         })
+    }
+
+    /// Rebuilds the shared HTTP client cleanly, dropping any stale pooled HTTP/2 sockets
+    /// left behind after a Wi-Fi/VPN reconnect or network switch.
+    pub fn reset_connection_pool(&self) {
+        let cfg = self.config();
+        if let Ok(fresh) = build_http_client(&cfg) {
+            if let Ok(mut guard) = self.client.write() {
+                *guard = fresh;
+            }
+        }
+    }
+
+    /// Stores or updates browser session headers for a domain (e.g. synced from the Vayulyn Extension).
+    pub fn set_domain_session(&self, host: &str, headers: BTreeMap<String, String>) {
+        let key = normalize_session_host(host);
+        let filtered = filter_session_headers(headers);
+        if key.is_empty() || filtered.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.domain_sessions.write() {
+            guard.insert(
+                key.clone(),
+                DomainSession {
+                    host: key,
+                    headers: filtered,
+                    updated_at: Utc::now(),
+                },
+            );
+        }
+    }
+
+    /// Removes stored browser session headers for `host`.
+    pub fn remove_domain_session(&self, host: &str) {
+        let key = normalize_session_host(host);
+        if let Ok(mut guard) = self.domain_sessions.write() {
+            guard.remove(&key);
+        }
+    }
+
+    /// Lists all active stored domain sessions ordered newest-first.
+    #[must_use]
+    pub fn list_domain_sessions(&self) -> Vec<DomainSession> {
+        let mut list: Vec<DomainSession> = self
+            .domain_sessions
+            .read()
+            .map_or_default(|g| g.values().cloned().collect());
+        list.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        list
+    }
+
+    /// Merges matching stored domain session headers (exact host or parent domain suffix)
+    /// underneath any explicit request headers (explicit headers take precedence).
+    #[must_use]
+    pub fn headers_for_url(
+        &self,
+        url: &str,
+        explicit: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        let req_host = normalize_session_host(url);
+        if !req_host.is_empty() {
+            if let Ok(guard) = self.domain_sessions.read() {
+                // First match parent domain suffix (e.g. `dl1.host.co` inherits `host.co`),
+                // then override with exact host match if present.
+                let mut best_parent: Option<(&str, &DomainSession)> = None;
+                for (k, sess) in guard.iter() {
+                    if req_host == *k {
+                        best_parent = Some((k.as_str(), sess));
+                        break;
+                    }
+                    if req_host.ends_with(&format!(".{k}"))
+                        && best_parent.is_none_or(|(prev, _)| k.len() > prev.len())
+                    {
+                        best_parent = Some((k.as_str(), sess));
+                    }
+                }
+                if let Some((_, sess)) = best_parent {
+                    for (hk, hv) in &sess.headers {
+                        merged.insert(hk.clone(), hv.clone());
+                    }
+                }
+            }
+        }
+        for (hk, hv) in explicit {
+            merged.insert(hk.clone(), hv.clone());
+        }
+        merged
+    }
+
+    /// Verifies a batch of URLs using polite per-host throttling, the CAPTCHA circuit-breaker,
+    /// and automatic per-domain browser session headers.
+    pub async fn verify_batch_urls(
+        &self,
+        urls: &[String],
+        extra_headers: &BTreeMap<String, String>,
+        max_concurrency: usize,
+        resolve_hosters: bool,
+    ) -> Vec<VerifiedLink> {
+        let client = self.http_client();
+        let pairs: Vec<(String, BTreeMap<String, String>)> = urls
+            .iter()
+            .map(|u| (u.clone(), self.headers_for_url(u, extra_headers)))
+            .collect();
+        verify_batch_urls_with_headers(&client, &pairs, max_concurrency, resolve_hosters).await
     }
 
     /// Subscribes to live [`DownloadEvent`] updates.
@@ -360,7 +526,8 @@ impl DownloadEngine {
         headers: &BTreeMap<String, String>,
     ) -> Result<ProbeMetadata> {
         let client = self.http_client();
-        probe_url(&client, url, headers).await
+        let merged = self.headers_for_url(url, headers);
+        probe_url(&client, url, &merged).await
     }
 
     /// Lists all persisted downloads ordered newest-first.
@@ -383,7 +550,8 @@ impl DownloadEngine {
     pub async fn add_download(&self, req: DownloadRequest) -> Result<DownloadRecord> {
         let cfg = self.config();
         let client = self.http_client();
-        let resolved = resolve_direct_download(&client, &req.url, &req.headers).await?;
+        let req_headers = self.headers_for_url(&req.url, &req.headers);
+        let resolved = resolve_direct_download(&client, &req.url, &req_headers).await?;
         let meta = resolved.metadata;
         let id = Uuid::new_v4().to_string();
         let save_dir = req
@@ -712,7 +880,8 @@ impl DownloadEngine {
             self.store.upsert_download(rec)?;
             self.emit_state(rec);
 
-            let resolved = resolve_direct_download(&client, &rec.url, &rec.headers).await?;
+            let resolved_headers = self.headers_for_url(&rec.url, &rec.headers);
+            let resolved = resolve_direct_download(&client, &rec.url, &resolved_headers).await?;
             rec.final_url = resolved.direct_url;
             rec.total_size = resolved.metadata.content_length;
             rec.supports_range = resolved.metadata.supports_range;
@@ -765,7 +934,8 @@ impl DownloadEngine {
             self.store.upsert_download(rec)?;
             self.emit_state(rec);
 
-            let resolved = resolve_direct_download(&client, &rec.url, &rec.headers).await?;
+            let resolved_headers = self.headers_for_url(&rec.url, &rec.headers);
+            let resolved = resolve_direct_download(&client, &rec.url, &resolved_headers).await?;
             validate_resume_consistency(rec, &resolved.metadata)?;
             rec.final_url = resolved.direct_url;
             for (k, v) in resolved.extra_headers {
@@ -841,11 +1011,29 @@ impl DownloadEngine {
 
             match transfer_res {
                 Ok(()) => break,
+                Err(VayulynError::RangeNotSupported) => {
+                    // Server lied about Accept-Ranges or ignored Range header mid-transfer:
+                    // transparently downgrade to single-stream and clean old segment checkpoints!
+                    rec.supports_range = false;
+                    rec.downloaded_bytes = 0;
+                    let _ = self.store.save_segments(&rec.id, &[], 0);
+                    self.store.upsert_download(rec)?;
+                    self.run_single_stream_download(
+                        rec,
+                        Arc::clone(&per_dl_limiter),
+                        ctrl_rx.clone(),
+                        &cfg,
+                        is_low_speed_throttled,
+                    )
+                    .await?;
+                    break;
+                }
                 Err(VayulynError::LinkExpired { .. })
                     if attempt == 0 && (rec.url != rec.final_url || rec.url.contains('#')) =>
                 {
+                    let fresh_headers = self.headers_for_url(&rec.url, &rec.headers);
                     if let Ok(fresh) =
-                        resolve_direct_download(&client, &rec.url, &rec.headers).await
+                        resolve_direct_download(&client, &rec.url, &fresh_headers).await
                     {
                         rec.final_url = fresh.direct_url;
                         for (k, v) in fresh.extra_headers {
@@ -860,6 +1048,14 @@ impl DownloadEngine {
                     });
                 }
                 Err(err) => return Err(err),
+            }
+        }
+
+        // Pre-finalize exact byte-count integrity check (never finalize a silently truncated file).
+        if let Some(expected) = rec.total_size.filter(|&s| s > 0) {
+            let actual = std::fs::metadata(&rec.part_path).map_or(0, |m| m.len());
+            if actual != expected {
+                return Err(VayulynError::TruncatedFile { expected, actual });
             }
         }
 
@@ -922,8 +1118,11 @@ impl DownloadEngine {
         // halves concurrency immediately on HTTP 429/503 backpressure.
         let aimd = Arc::new(AimdController::new(max_conns, max_conns));
         let bytes_since_tick = Arc::new(AtomicU64::new(0));
-        let base_headers = Arc::new(build_header_map(&rec.headers));
+        let base_headers = Arc::new(build_header_map(
+            &self.headers_for_url(&rec.url, &rec.headers),
+        ));
         let url = Arc::new(rec.final_url.clone());
+        let expects_html = expects_html_file(&rec.filename);
 
         let mut workers: JoinSet<std::result::Result<u32, (u32, VayulynError)>> = JoinSet::new();
         let session_started = Instant::now();
@@ -990,6 +1189,7 @@ impl DownloadEngine {
                     max_retries: cfg.max_retries_per_segment,
                     read_timeout_secs: cfg.read_timeout_secs.max(1),
                     is_low_speed_throttled,
+                    expects_html,
                 };
 
                 workers.spawn(async move {
@@ -1122,7 +1322,8 @@ impl DownloadEngine {
         is_low_speed_throttled: bool,
     ) -> Result<()> {
         let client = self.http_client();
-        let headers = build_header_map(&rec.headers);
+        let headers = build_header_map(&self.headers_for_url(&rec.url, &rec.headers));
+        let expects_html = expects_html_file(&rec.filename);
         let max_attempts = cfg.max_retries_per_segment.max(1);
         let stall_timeout = Duration::from_secs(cfg.read_timeout_secs.max(1));
         let trickle_window = Duration::from_secs(cfg.read_timeout_secs.max(10));
@@ -1184,6 +1385,16 @@ impl DownloadEngine {
             if !status.is_success() {
                 return Err(VayulynError::HttpStatus {
                     status: status.as_u16(),
+                    url: rec.final_url.clone(),
+                });
+            }
+
+            let resp_ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok());
+            if !expects_html && is_html_content_type(resp_ct) {
+                return Err(VayulynError::UnexpectedHtmlResponse {
                     url: rec.final_url.clone(),
                 });
             }
@@ -1325,6 +1536,7 @@ struct SegmentWorkerCtx {
     max_retries: u32,
     read_timeout_secs: u64,
     is_low_speed_throttled: bool,
+    expects_html: bool,
 }
 
 /// 256 KiB per-worker write-coalescing buffer drastically cuts OS write syscalls & threadpool hops.
@@ -1418,11 +1630,37 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
             continue;
         }
 
-        if status != StatusCode::PARTIAL_CONTENT
-            && !(status == StatusCode::OK && range_bounds.0 == 0)
-        {
+        if status == StatusCode::OK && range_bounds.0 > 0 {
+            return Err(VayulynError::RangeNotSupported);
+        }
+
+        if status != StatusCode::PARTIAL_CONTENT && status != StatusCode::OK {
             return Err(VayulynError::HttpStatus {
                 status: status.as_u16(),
+                url: (*ctx.url).clone(),
+            });
+        }
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            if let Some(cr) = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+            {
+                if let Some(actual_start) = parse_content_range_start(cr) {
+                    if actual_start != range_bounds.0 {
+                        return Err(VayulynError::RangeNotSupported);
+                    }
+                }
+            }
+        }
+
+        let resp_ct = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+        if !ctx.expects_html && is_html_content_type(resp_ct) {
+            return Err(VayulynError::UnexpectedHtmlResponse {
                 url: (*ctx.url).clone(),
             });
         }

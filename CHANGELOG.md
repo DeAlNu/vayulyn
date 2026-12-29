@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
+### Added (Field-Ready Browser Session Bridge, Polite Batch Verification & Deep Transfer Hardening)
+- **User-Assisted Browser Session Sync (`engine.rs`, `companion.rs`, `apps/browser-extension/`):**
+  - Added per-domain `DomainSession` registry (`Cookie`, `User-Agent`, `Referer`, `Authorization`) persisted in `%LOCALAPPDATA%\Vayulyn\sessions.json` with automatic subdomain inheritance (`dl1.host.co` inherits `host.co`).
+  - Added `POST /api/v1/session` companion endpoint + **Sync Site Session (Cookies)** button & right-click menu item in the Vayulyn MV3 browser extension (plus automatic session refresh during page/selection/video grabs and intercepted downloads).
+  - Never bypasses CAPTCHAs — lets the user verify 1 link in their own browser, sync their legitimate session in 1 click, and immediately Re-Verify/Resume the entire batch.
+- **Polite Per-Host Batch Verification & CAPTCHA Circuit-Breaker (`batch.rs`):**
+  - Limits concurrent verifications to `2` per remote host with a `300ms` stagger (loopback stays unthrottled) and 1 polite retry on `HTTP 429`.
+  - Automatically trips a circuit-breaker after 3 consecutive CAPTCHA/Cloudflare responses on the same host, short-circuiting remaining links cleanly without flooding the host.
+- **Mid-Download Field Corruption & Protocol Hardening (`engine.rs`, `error.rs`, `sanitizer.rs`):**
+  - **Mid-Download HTML Guard:** Refuses to write `text/html` login/CAPTCHA/limit pages into binary `.vayulyn.part` files (`UnexpectedHtmlResponse`).
+  - **Lying-Range Auto-Downgrade:** Automatically detects servers that advertise `Accept-Ranges: bytes` but reply `200 OK` (or mismatched `Content-Range` start byte) to ranged requests, cleans stale checkpoints, and downgrades transparently to single-stream download.
+  - **Pre-Finalize Exact Byte Integrity:** Verifies final `.vayulyn.part` length equals expected `Content-Length` before atomic rename (`TruncatedFile`).
+  - **Stale Socket Pool Flush:** Rebuilds the HTTP client connection pool automatically when network transitions from Offline → Online.
+  - **Windows `MAX_PATH`-Safe Multi-Part Truncation:** Preserves compound archive suffixes (`.part01.rar`, `.part42.rar`, `.tar.zst`, `.7z.001`) while capping filename length at 140 chars.
+- **Actionable Browser-Verify & Session UX (`AddDownloadModal.tsx`, `App.tsx`):**
+  - Added **Browser Verification Assistant Banner** in Batch LinkGrabber with **Open in Browser**, **Re-Verify CAPTCHA Links**, clickable `CAPTCHA` row badges, and collapsible **Browser Session / Cookies** panel (live synced pills + manual Cookie/User-Agent input).
+  - Added safe `open_url_in_browser` command (`validate_http_url` + `rundll32 url.dll,FileProtocolHandler`, immune to `cmd.exe` metacharacter injection) and 1-click **Open in Browser** buttons on `link_expired` / `CAPTCHA` / `403` queue rows.
+
 ## [0.9.2] - 2026-12-29
 
 ### Added (Absolute Resilience Pack, System Tray Lifecycle & Human-Error Protection)

@@ -315,7 +315,13 @@ pub fn extract_and_expand_urls(raw_text: &str) -> Vec<String> {
 /// Concurrently probes (and optionally resolves file-hoster landing pages for) up to
 /// `max_concurrency` candidate URLs to verify reachability, true filenames, file sizes,
 /// and multi-segment range capability before queuing downloads.
-#[allow(clippy::too_many_lines)]
+///
+/// Includes:
+/// - **Per-host polite concurrency cap (2 max + 300ms stagger)** on remote hosts to avoid
+///   tripping Cloudflare / hoster rate limits (loopback `127.0.0.1` / `localhost` runs unthrottled).
+/// - **Per-host CAPTCHA circuit-breaker:** after 3 consecutive CAPTCHA/browser-verification gates
+///   on the same remote host, remaining URLs for that host short-circuit cleanly with `needs_browser=true`.
+/// - **Per-URL header override support** via [`verify_batch_urls_with_headers`].
 pub async fn verify_batch_urls(
     client: &Client,
     urls: &[String],
@@ -323,27 +329,140 @@ pub async fn verify_batch_urls(
     max_concurrency: usize,
     resolve_hosters: bool,
 ) -> Vec<VerifiedLink> {
-    let sem = std::sync::Arc::new(Semaphore::new(max_concurrency.max(1)));
+    let pairs: Vec<(String, BTreeMap<String, String>)> =
+        urls.iter().map(|u| (u.clone(), headers.clone())).collect();
+    verify_batch_urls_with_headers(client, &pairs, max_concurrency, resolve_hosters).await
+}
+
+/// Host-aware variant of [`verify_batch_urls`] allowing distinct session headers per URL.
+#[allow(clippy::too_many_lines)]
+pub async fn verify_batch_urls_with_headers(
+    client: &Client,
+    url_headers: &[(String, BTreeMap<String, String>)],
+    max_concurrency: usize,
+    resolve_hosters: bool,
+) -> Vec<VerifiedLink> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let sem = Arc::new(Semaphore::new(max_concurrency.max(1)));
+    let host_sems: Arc<Mutex<HashMap<String, Arc<Semaphore>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let host_captcha_streak: Arc<Mutex<HashMap<String, usize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut set = JoinSet::new();
 
-    for (idx, url) in urls.iter().enumerate() {
+    for (idx, (url, hdrs)) in url_headers.iter().enumerate() {
         let cli = client.clone();
         let u = url.clone();
-        let hdrs = headers.clone();
-        let sem_ref = std::sync::Arc::clone(&sem);
+        let hdrs = hdrs.clone();
+        let sem_ref = Arc::clone(&sem);
+        let host_sems_ref = Arc::clone(&host_sems);
+        let captcha_ref = Arc::clone(&host_captcha_streak);
 
         set.spawn(async move {
-            let _permit = sem_ref.acquire_owned().await.ok();
+            let host = extract_verify_host(&u);
+            let is_loopback =
+                host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
             let frag_guess = extract_fragment_filename(&u);
 
+            // Fast-fail via per-host CAPTCHA circuit-breaker (avoids hammering Cloudflare 40+ times).
+            let tripped = captcha_ref
+                .lock()
+                .await
+                .get(&host)
+                .copied()
+                .is_some_and(|n| n >= 3);
+            if tripped && resolve_hosters {
+                let guess = frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
+                return (
+                    idx,
+                    VerifiedLink {
+                        url: u,
+                        online: false,
+                        category: FileCategory::from_filename(&guess),
+                        filename: guess,
+                        content_length: None,
+                        supports_range: false,
+                        content_type: None,
+                        resolved_url: None,
+                        was_resolved: false,
+                        needs_browser: true,
+                        error: Some(
+                            "Skipped: host requires browser verification (CAPTCHA) — verify 1 link in browser, sync session via Vayulyn Extension, then Re-Verify"
+                                .to_string(),
+                        ),
+                    },
+                );
+            }
+
+            let host_sem = {
+                let mut map = host_sems_ref.lock().await;
+                Arc::clone(
+                    map.entry(host.clone())
+                        .or_insert_with(|| Arc::new(Semaphore::new(if is_loopback { 6 } else { 2 }))),
+                )
+            };
+            let _host_permit = host_sem.acquire_owned().await.ok();
+            let _permit = sem_ref.acquire_owned().await.ok();
+
+            if !is_loopback && idx > 0 {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+
+            // Re-check circuit-breaker right after acquiring slot.
+            let tripped_now = captcha_ref
+                .lock()
+                .await
+                .get(&host)
+                .copied()
+                .is_some_and(|n| n >= 3);
+            if tripped_now && resolve_hosters {
+                let guess = frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
+                return (
+                    idx,
+                    VerifiedLink {
+                        url: u,
+                        online: false,
+                        category: FileCategory::from_filename(&guess),
+                        filename: guess,
+                        content_length: None,
+                        supports_range: false,
+                        content_type: None,
+                        resolved_url: None,
+                        was_resolved: false,
+                        needs_browser: true,
+                        error: Some(
+                            "Skipped: host requires browser verification (CAPTCHA) — verify 1 link in browser, sync session via Vayulyn Extension, then Re-Verify"
+                                .to_string(),
+                        ),
+                    },
+                );
+            }
+
             let verified = if resolve_hosters {
-                match tokio::time::timeout(
+                let mut attempt_res = tokio::time::timeout(
                     Duration::from_secs(18),
                     resolve_direct_download(&cli, &u, &hdrs),
                 )
-                .await
+                .await;
+
+                // One polite retry on HTTP 429 rate-limit during verification.
+                if let Ok(Err(crate::error::VayulynError::HttpStatus { status: 429, .. })) =
+                    attempt_res
                 {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    attempt_res = tokio::time::timeout(
+                        Duration::from_secs(18),
+                        resolve_direct_download(&cli, &u, &hdrs),
+                    )
+                    .await;
+                }
+
+                match attempt_res {
                     Ok(Ok(resolved)) => {
+                        captcha_ref.lock().await.remove(&host);
                         let cat = FileCategory::from_filename(&resolved.metadata.filename);
                         VerifiedLink {
                             url: u,
@@ -365,8 +484,13 @@ pub async fn verify_batch_urls(
                     }
                     Ok(Err(err)) => {
                         let msg = err.to_string();
-                        let needs_browser = msg.to_ascii_lowercase().contains("captcha")
-                            || msg.to_ascii_lowercase().contains("browser verification");
+                        let lower = msg.to_ascii_lowercase();
+                        let needs_browser = lower.contains("captcha")
+                            || lower.contains("browser verification");
+                        if needs_browser {
+                            let mut map = captcha_ref.lock().await;
+                            *map.entry(host.clone()).or_insert(0) += 1;
+                        }
                         let guess =
                             frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
                         VerifiedLink {
@@ -477,7 +601,7 @@ pub async fn verify_batch_urls(
         });
     }
 
-    let mut ordered = Vec::with_capacity(urls.len());
+    let mut ordered = Vec::with_capacity(url_headers.len());
     while let Some(joined) = set.join_next().await {
         if let Ok(item) = joined {
             ordered.push(item);
@@ -485,6 +609,13 @@ pub async fn verify_batch_urls(
     }
     ordered.sort_by_key(|(idx, _)| *idx);
     ordered.into_iter().map(|(_, v)| v).collect()
+}
+
+fn extract_verify_host(raw_url: &str) -> String {
+    url::Url::parse(raw_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default()
 }
 
 fn extract_anchor_text_map(html: &str) -> BTreeMap<String, String> {

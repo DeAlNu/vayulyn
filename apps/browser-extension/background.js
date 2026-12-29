@@ -73,6 +73,11 @@ function setupContextMenus() {
       title: "Grab Video on This Page with Vayulyn",
       contexts: ["page", "video"],
     });
+    chrome.contextMenus.create({
+      id: "vayulyn-sync-session",
+      title: "Sync This Site's Session (Cookies) to Vayulyn",
+      contexts: ["page"],
+    });
   });
 }
 
@@ -134,6 +139,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     const domLinks = await collectDomLinksFromTab(tab?.id, true);
     const combined = [domLinks, info.selectionText || ""].filter(Boolean).join("\n");
     if (!combined.trim()) return;
+    if (tab?.url && /^https?:\/\//i.test(tab.url)) {
+      void syncDomainSessionToCompanion(tab.url, tab.url);
+    }
     const ok = await postCompanion("/api/v1/batch", { raw_text: combined });
     notifyBrowser(
       ok ? "Opened in Vayulyn Batch LinkGrabber" : "Vayulyn Desktop Offline",
@@ -148,10 +156,26 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       notifyBrowser("No Links Found", "No downloadable links detected on this page.");
       return;
     }
+    if (tab?.url && /^https?:\/\//i.test(tab.url)) {
+      void syncDomainSessionToCompanion(tab.url, tab.url);
+    }
     const ok = await postCompanion("/api/v1/batch", { raw_text: domLinks });
     notifyBrowser(
       ok ? "Page Links Sent to Vayulyn" : "Vayulyn Desktop Offline",
       ok ? "Click Verify All Links in Vayulyn to inspect." : "Start Vayulyn Desktop first."
+    );
+    return;
+  }
+
+  if (info.menuItemId === "vayulyn-sync-session") {
+    const pageUrl = tab?.url || info.pageUrl;
+    if (!pageUrl || !/^https?:\/\//i.test(pageUrl)) return;
+    const res = await syncDomainSessionToCompanion(pageUrl, pageUrl);
+    notifyBrowser(
+      res.ok ? "Session Synced to Vayulyn" : "Vayulyn Desktop Offline",
+      res.ok
+        ? `Synced ${res.cookieCount} cookie(s) for ${res.host}.`
+        : "Start Vayulyn Desktop first."
     );
     return;
   }
@@ -409,8 +433,43 @@ async function postCompanion(path, bodyObj) {
   }
 }
 
+async function syncDomainSessionToCompanion(targetUrl, referrerUrl) {
+  try {
+    const parsed = new URL(targetUrl);
+    const host = parsed.hostname.toLowerCase();
+    const cookies = await chrome.cookies.getAll({ url: targetUrl });
+    const headers = {
+      "User-Agent": navigator.userAgent,
+    };
+    if (referrerUrl && /^https?:\/\//i.test(referrerUrl)) {
+      headers["Referer"] = referrerUrl;
+    }
+    if (cookies.length > 0) {
+      headers["Cookie"] = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    }
+    const ok = await postCompanion("/api/v1/session", {
+      host,
+      url: targetUrl,
+      headers,
+      cookie_count: cookies.length,
+    });
+    return { ok, host, cookieCount: cookies.length };
+  } catch {
+    return { ok: false, host: "", cookieCount: 0 };
+  }
+}
+
 async function dispatchIntercept({ url, filename, referrerPageUrl, silent }) {
   const headers = await collectSessionHeaders(url, referrerPageUrl);
+  // Keep domain session cache warm whenever an authenticated/verified browser download passes through.
+  if (headers["Cookie"]) {
+    void postCompanion("/api/v1/session", {
+      host: new URL(url).hostname.toLowerCase(),
+      url,
+      headers,
+      cookie_count: headers["Cookie"].split(";").length,
+    });
+  }
   const payload = {
     url,
     filename,
@@ -505,8 +564,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, reason: "no_links" });
         return;
       }
+      if (msg.pageUrl && /^https?:\/\//i.test(msg.pageUrl)) {
+        void syncDomainSessionToCompanion(msg.pageUrl, msg.pageUrl);
+      }
       const ok = await postCompanion("/api/v1/batch", { raw_text: domLinks });
       sendResponse({ ok });
+    })();
+    return true;
+  }
+
+  if (msg.type === "SYNC_SITE_SESSION") {
+    (async () => {
+      const res = await syncDomainSessionToCompanion(msg.url, msg.url);
+      sendResponse(res);
     })();
     return true;
   }

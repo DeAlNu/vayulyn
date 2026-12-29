@@ -21,8 +21,8 @@ use tokio::sync::Semaphore;
 use vayulyn_core::{
     batch::{
         extract_and_expand_urls, extract_grabbed_batch as core_extract_grabbed_batch,
-        extract_grabbed_links as core_extract_grabbed_links,
-        verify_batch_urls as core_verify_batch_urls, GrabbedBatch, GrabbedLink, VerifiedLink,
+        extract_grabbed_links as core_extract_grabbed_links, GrabbedBatch, GrabbedLink,
+        VerifiedLink,
     },
     check_internet_connectivity,
     dash::download_dash_stream,
@@ -33,11 +33,13 @@ use vayulyn_core::{
         remux_ts_to_mp4_if_available, schedule_system_shutdown, MediaCancelHandle,
         MediaExtractInfo, SidecarStatus,
     },
-    is_transient_error_message, query_disk_space_async,
+    is_transient_error_message,
+    probe::validate_http_url,
+    query_disk_space_async,
     sanitizer::sanitize_filename,
-    validate_proxy_url, DiskSpaceInfo, DownloadEngine, DownloadEvent, DownloadProgress,
-    DownloadRecord, DownloadRequest, DownloadStatus, DuplicatePolicy, EngineConfig,
-    ExpectedChecksum, ProbeMetadata, Segment, WakeLockGuard,
+    validate_proxy_url, DiskSpaceInfo, DomainSession, DownloadEngine, DownloadEvent,
+    DownloadProgress, DownloadRecord, DownloadRequest, DownloadStatus, DuplicatePolicy,
+    EngineConfig, ExpectedChecksum, ProbeMetadata, Segment, WakeLockGuard,
 };
 
 const fn default_max_concurrent() -> usize {
@@ -165,6 +167,7 @@ struct AppState {
     engine: DownloadEngine,
     local_bin_dir: PathBuf,
     settings_path: PathBuf,
+    sessions_path: PathBuf,
     settings_lock: Arc<std::sync::Mutex<PersistedSettings>>,
     automation: Arc<AutomationFlags>,
     active_media: Arc<std::sync::Mutex<HashMap<String, ActiveMediaJob>>>,
@@ -357,6 +360,8 @@ struct BatchQueuePayload {
     speed_limit_bps_per_file: Option<u64>,
     #[serde(default)]
     duplicate_policy: DuplicatePolicy,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
     start_immediately: bool,
 }
 
@@ -391,14 +396,17 @@ async fn verify_batch_urls(
             urls.len()
         ),
     );
-    let client = state.engine.http_client();
-    let results = core_verify_batch_urls(&client, &urls, &hdrs, 6, resolve).await;
+    let results = state
+        .engine
+        .verify_batch_urls(&urls, &hdrs, 6, resolve)
+        .await;
     let online = results.iter().filter(|r| r.online).count();
     let resolved = results.iter().filter(|r| r.was_resolved).count();
+    let captcha = results.iter().filter(|r| r.needs_browser).count();
     state.logger.info(
         "batch",
         format!(
-            "Batch verification done: {online}/{} online ({resolved} hoster pages resolved)",
+            "Batch verification done: {online}/{} online ({resolved} resolved, {captcha} CAPTCHA/browser-check)",
             results.len()
         ),
     );
@@ -465,12 +473,13 @@ async fn add_batch_downloads_pro(
 
     let mut added = Vec::with_capacity(payload.items.len());
     for item in payload.items {
+        let req_headers = state.engine.headers_for_url(&item.url, &payload.headers);
         let req = DownloadRequest {
             url: item.url,
             save_dir: Some(target_dir.clone()),
             filename: item.filename.filter(|s| !s.trim().is_empty()),
             referrer_page_url: item.referrer_page_url,
-            headers: BTreeMap::new(),
+            headers: req_headers,
             max_connections: Some(conns),
             speed_limit_bps: speed_cap,
             expected_checksum: None,
@@ -523,6 +532,7 @@ async fn add_batch_downloads(
             max_connections_per_file: max_connections,
             speed_limit_bps_per_file: None,
             duplicate_policy: DuplicatePolicy::Rename,
+            headers: BTreeMap::new(),
             start_immediately,
         },
     )
@@ -780,6 +790,87 @@ fn get_system_health(state: State<'_, AppState>) -> SystemHealthStatus {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default()
+}
+
+#[tauri::command]
+fn open_url_in_browser(url: String) -> Result<(), String> {
+    let parsed = validate_http_url(url.trim()).map_err(|e| e.to_string())?;
+    let clean = parsed.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", &clean]);
+        hide_console_window(&mut cmd);
+        cmd.spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&clean)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_domain_sessions(state: State<'_, AppState>) -> Vec<DomainSession> {
+    state.engine.list_domain_sessions()
+}
+
+#[tauri::command]
+fn save_domain_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    host: String,
+    cookie: String,
+    user_agent: Option<String>,
+    referer: Option<String>,
+) -> Result<Vec<DomainSession>, String> {
+    let clean_host = host.trim().to_string();
+    if clean_host.is_empty() {
+        return Err("Host/domain cannot be empty.".to_string());
+    }
+    let mut headers = BTreeMap::new();
+    let trimmed_cookie = cookie.trim();
+    if !trimmed_cookie.is_empty() {
+        headers.insert("Cookie".to_string(), trimmed_cookie.to_string());
+    }
+    if let Some(ua) = user_agent.filter(|s| !s.trim().is_empty()) {
+        headers.insert("User-Agent".to_string(), ua.trim().to_string());
+    }
+    if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        headers.insert("Referer".to_string(), r.trim().to_string());
+    }
+    if headers.is_empty() {
+        return Err("Provide at least a Cookie or User-Agent value.".to_string());
+    }
+    state.engine.set_domain_session(&clean_host, headers);
+    let list = state.engine.list_domain_sessions();
+    companion::save_domain_sessions(&state.sessions_path, &list);
+    state
+        .logger
+        .info("session", format!("Saved manual session headers for {clean_host}"));
+    let _ = app.emit(
+        "vayulyn://session-synced",
+        serde_json::json!({ "host": clean_host, "cookie_count": trimmed_cookie.split(';').filter(|p| !p.trim().is_empty()).count() }),
+    );
+    Ok(list)
+}
+
+#[tauri::command]
+fn remove_domain_session(state: State<'_, AppState>, host: String) -> Vec<DomainSession> {
+    state.engine.remove_domain_session(&host);
+    let list = state.engine.list_domain_sessions();
+    companion::save_domain_sessions(&state.sessions_path, &list);
+    list
 }
 
 #[tauri::command]
@@ -1763,6 +1854,7 @@ pub fn run() {
     }
 
     let (cfg, data_dir, local_bin_dir, settings_path, persisted) = default_paths();
+    let sessions_path = data_dir.join("sessions.json");
     let default_dir = cfg.default_download_dir.clone();
     let max_media_concurrent = cfg.max_concurrent_downloads.clamp(1, 16);
     let logger = DiagnosticsLogger::new(&data_dir);
@@ -1781,6 +1873,9 @@ pub fn run() {
         ),
     );
     let engine = DownloadEngine::new(cfg).expect("failed to initialize Vayulyn core engine");
+    for sess in companion::load_domain_sessions(&sessions_path) {
+        engine.set_domain_session(&sess.host, sess.headers);
+    }
     let automation = Arc::new(AutomationFlags {
         auto_sort: AtomicBool::new(persisted.auto_sort),
         auto_extract_zip: AtomicBool::new(persisted.auto_extract_zip),
@@ -1806,11 +1901,13 @@ pub fn run() {
     let setup_logger = logger.clone();
     let event_logger = logger.clone();
 
+    let companion_sessions_path = sessions_path.clone();
     tauri::Builder::default()
         .manage(AppState {
             engine,
             local_bin_dir,
             settings_path,
+            sessions_path,
             settings_lock: settings_arc,
             automation,
             active_media: active_media_arc,
@@ -1876,6 +1973,7 @@ pub fn run() {
                 companion_engine,
                 app.handle().clone(),
                 setup_logger.clone(),
+                companion_sessions_path,
             );
 
             // Background Wake-Lock & Network Auto-Reconnect Watchdog.
@@ -1884,6 +1982,7 @@ pub fn run() {
                 let mut wake_guard: Option<WakeLockGuard> = None;
                 let mut idle_ticks = 0u32;
                 let mut tick = 0u64;
+                let mut was_offline = false;
                 let mut last_health = SystemHealthStatus::default();
 
                 loop {
@@ -1964,6 +2063,15 @@ pub fn run() {
                             next_online = is_online;
 
                             if is_online {
+                                if was_offline {
+                                    // Flush stale pooled HTTP/2 sockets left over from dead Wi-Fi/VPN interface.
+                                    watchdog_engine.reset_connection_pool();
+                                    watchdog_logger.info(
+                                        "network",
+                                        "Network reconnected — flushed stale HTTP connection pool",
+                                    );
+                                    was_offline = false;
+                                }
                                 let mut resumed = 0usize;
                                 for rec in candidates {
                                     let allowed = watchdog_retries
@@ -1998,6 +2106,8 @@ pub fn run() {
                                         ),
                                     );
                                 }
+                            } else {
+                                was_offline = true;
                             }
                         } else {
                             next_online = true;
@@ -2134,6 +2244,10 @@ pub fn run() {
             safe_quit_app,
             cancel_shutdown_command,
             get_system_health,
+            open_url_in_browser,
+            list_domain_sessions,
+            save_domain_session,
+            remove_domain_session,
             refresh_download_link,
             delete_download,
             set_global_speed_limit,

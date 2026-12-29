@@ -8,6 +8,7 @@ const sensitivityDesc = document.getElementById("sensitivity-desc");
 const excludedDomainsInput = document.getElementById("excluded-domains");
 const grabPageBtn = document.getElementById("grab-page-btn");
 const grabLinksBtn = document.getElementById("grab-links-btn");
+const syncSessionBtn = document.getElementById("sync-session-btn");
 const quickUrlInput = document.getElementById("quick-url");
 const sendBtn = document.getElementById("send-btn");
 const feedback = document.getElementById("feedback");
@@ -67,7 +68,7 @@ chrome.runtime.sendMessage({ type: "GET_STATE" }, (state) => {
   excludedDomainsInput.value = state.excludedDomains || "";
 
   if (state.online) {
-    statusPill.textContent = `Desktop v${state.version || "0.7"}`;
+    statusPill.textContent = `Desktop v${state.version || "0.10.0"}`;
     statusPill.className = "pill online";
   } else {
     statusPill.textContent = "Desktop Offline";
@@ -142,12 +143,30 @@ grabLinksBtn.addEventListener("click", () => {
   }
   feedback.textContent = "Scanning page links...";
   chrome.runtime.sendMessage(
-    { type: "GRAB_PAGE_LINKS", tabId: activeTabId },
+    { type: "GRAB_PAGE_LINKS", tabId: activeTabId, pageUrl: activeTabUrl },
     (resp) => {
       if (resp && resp.ok) {
         feedback.textContent = "Sent page links to Vayulyn Batch LinkGrabber!";
       } else if (resp && resp.reason === "no_links") {
         feedback.textContent = "No downloadable links found on this tab.";
+      } else {
+        feedback.textContent = "Start Vayulyn Desktop first.";
+      }
+    }
+  );
+});
+
+syncSessionBtn.addEventListener("click", () => {
+  if (!activeTabUrl || !/^https?:\/\//i.test(activeTabUrl)) {
+    feedback.textContent = "Open the verified HTTP/HTTPS site tab first.";
+    return;
+  }
+  feedback.textContent = "Syncing browser session cookies...";
+  chrome.runtime.sendMessage(
+    { type: "SYNC_SITE_SESSION", url: activeTabUrl },
+    (resp) => {
+      if (resp && resp.ok) {
+        feedback.textContent = `Synced ${resp.cookieCount} cookie(s) for ${resp.host}!`;
       } else {
         feedback.textContent = "Start Vayulyn Desktop first.";
       }

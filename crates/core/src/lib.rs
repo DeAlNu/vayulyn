@@ -25,7 +25,7 @@ pub use config::{
     validate_proxy_url, ChecksumAlgorithm, DownloadRequest, DuplicatePolicy, EngineConfig,
     ExpectedChecksum,
 };
-pub use engine::{DownloadEngine, DownloadEvent, DownloadProgress};
+pub use engine::{DomainSession, DownloadEngine, DownloadEvent, DownloadProgress};
 pub use error::{is_transient_error_message, Result, VayulynError};
 pub use hooks::{check_internet_connectivity, WakeLockGuard};
 pub use io::{

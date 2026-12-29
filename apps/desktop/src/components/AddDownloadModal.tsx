@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
+  Cookie,
   Download,
+  ExternalLink,
   Film,
   Layers,
   ListChecks,
   Loader2,
   Music,
+  RefreshCw,
   Scissors,
   Search,
   ShieldCheck,
@@ -19,6 +22,7 @@ import type {
   AddDownloadPayload,
   ChecksumAlgorithm,
   DiskSpaceInfo,
+  DomainSession,
   DownloadRecord,
   DuplicatePolicy,
   FileCategory,
@@ -161,6 +165,11 @@ export const AddDownloadModal: React.FC<Props> = ({
   const [batchFilter, setBatchFilter] = useState<BatchFilter>("downloadable");
   const [verifyingBatch, setVerifyingBatch] = useState(false);
   const [startBatchNow, setStartBatchNow] = useState(true);
+  const [domainSessions, setDomainSessions] = useState<DomainSession[]>([]);
+  const [showSessionPanel, setShowSessionPanel] = useState(false);
+  const [manualCookie, setManualCookie] = useState("");
+  const [manualUserAgent, setManualUserAgent] = useState("");
+  const [savingSession, setSavingSession] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const submitLockRef = useRef(false);
@@ -250,6 +259,26 @@ export const AddDownloadModal: React.FC<Props> = ({
         .then(applyGrabbedBatch)
         .catch(() => {});
     }
+
+    void api
+      .listDomainSessions()
+      .then(setDomainSessions)
+      .catch(() => {});
+
+    let unlistenSession: (() => void) | undefined;
+    void api
+      .onSessionSynced(() => {
+        void api
+          .listDomainSessions()
+          .then(setDomainSessions)
+          .catch(() => {});
+      })
+      .then((fn) => {
+        unlistenSession = fn;
+      });
+    return () => {
+      if (unlistenSession) unlistenSession();
+    };
   }, []);
 
   const parseHeadersText = (): Record<string, string> => {
@@ -538,15 +567,62 @@ export const AddDownloadModal: React.FC<Props> = ({
     setSelectedBatchUrls(new Set(matching));
   };
 
-  const handleVerifyAllBatch = async () => {
-    const urlsToVerify = visibleBatchLinks.map((l) => l.url);
+  const buildManualSessionHeaders = (): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (manualCookie.trim()) out["Cookie"] = manualCookie.trim();
+    if (manualUserAgent.trim()) out["User-Agent"] = manualUserAgent.trim();
+    return out;
+  };
+
+  const captchaLinks = useMemo(
+    () =>
+      grabbedLinks.filter((l) => Boolean(verifiedMap[l.url]?.needs_browser)),
+    [grabbedLinks, verifiedMap]
+  );
+
+  const primaryBatchHost = useMemo(() => {
+    const sample = captchaLinks[0]?.url ?? grabbedLinks[0]?.url ?? "";
+    try {
+      return new URL(sample).hostname.replace(/^www\./i, "");
+    } catch {
+      return "";
+    }
+  }, [captchaLinks, grabbedLinks]);
+
+  const handleSaveManualSession = async () => {
+    if (!primaryBatchHost) {
+      setError("Parse links first so Vayulyn knows which host to attach the session to.");
+      return;
+    }
+    if (!manualCookie.trim() && !manualUserAgent.trim()) {
+      setError("Paste a Cookie header (or User-Agent) from your verified browser tab.");
+      return;
+    }
+    setSavingSession(true);
+    setError(null);
+    try {
+      const updated = await api.saveDomainSession(
+        primaryBatchHost,
+        manualCookie.trim(),
+        manualUserAgent.trim() || undefined
+      );
+      setDomainSessions(updated);
+      onNotify(`Saved browser session for ${primaryBatchHost}. Click Re-Verify!`);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setSavingSession(false);
+    }
+  };
+
+  const runBatchVerify = async (urlsToVerify: string[]) => {
     if (urlsToVerify.length === 0) return;
     setVerifyingBatch(true);
     setError(null);
     try {
       const results = await api.verifyBatchUrls(
         urlsToVerify,
-        {},
+        buildManualSessionHeaders(),
         batchResolveHosters
       );
       const nextMap: Record<string, VerifiedLink> = { ...verifiedMap };
@@ -557,20 +633,31 @@ export const AddDownloadModal: React.FC<Props> = ({
       setSelectedBatchUrls((prev) => {
         const next = new Set(prev);
         for (const r of results) {
-          if (!r.online) next.delete(r.url);
+          if (r.online) next.add(r.url);
+          else next.delete(r.url);
         }
         return next;
       });
       const onlineCount = results.filter((r) => r.online).length;
       const resolvedCount = results.filter((r) => r.was_resolved).length;
+      const captchaCount = results.filter((r) => r.needs_browser).length;
+      if (captchaCount > 0) setShowSessionPanel(true);
       onNotify(
-        `Verified ${results.length} link(s): ${onlineCount} Online${resolvedCount > 0 ? ` (${resolvedCount} hoster pages resolved)` : ""}, ${results.length - onlineCount} Offline.`
+        `Verified ${results.length} link(s): ${onlineCount} Online${resolvedCount > 0 ? ` (${resolvedCount} resolved)` : ""}${captchaCount > 0 ? `, ${captchaCount} CAPTCHA (verify in browser + sync session)` : ""}, ${results.length - onlineCount - captchaCount} Offline.`
       );
     } catch (err) {
       setError(String(err));
     } finally {
       setVerifyingBatch(false);
     }
+  };
+
+  const handleVerifyAllBatch = async () => {
+    await runBatchVerify(visibleBatchLinks.map((l) => l.url));
+  };
+
+  const handleReverifyCaptcha = async () => {
+    await runBatchVerify(captchaLinks.map((l) => l.url));
   };
 
   const selectedBatchTotalBytes = useMemo(() => {
@@ -615,6 +702,7 @@ export const AddDownloadModal: React.FC<Props> = ({
             ? Math.round(capNum * 1024)
             : undefined,
         duplicate_policy: batchDuplicatePolicy,
+        headers: buildManualSessionHeaders(),
         start_immediately: startBatchNow,
       });
       onMaxConcurrentUpdated?.(batchMaxConcurrent);
@@ -1398,6 +1486,126 @@ export const AddDownloadModal: React.FC<Props> = ({
 
               {grabbedLinks.length > 0 && (
                 <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3">
+                  {/* CAPTCHA / Browser Verification Assistant Banner */}
+                  {captchaLinks.length > 0 && (
+                    <div className="rounded-md border border-[var(--warn-border)] bg-[var(--warn-soft)] p-2.5 text-[11px] text-[var(--warn)]">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold">
+                            {captchaLinks.length} link(s) require browser verification (CAPTCHA / Cloudflare)
+                          </div>
+                          <div className="mt-0.5 leading-relaxed opacity-90">
+                            1. Open 1 link in your browser &amp; pass verification. 2. Click{" "}
+                            <strong>Sync Site Session</strong> in the Vayulyn Extension (or paste Cookie below). 3. Click{" "}
+                            <strong>Re-Verify CAPTCHA Links</strong>.
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void api
+                                .openUrlInBrowser(captchaLinks[0].url)
+                                .catch((e) => setError(String(e)))
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-[var(--warn-border)] bg-[var(--bg-surface)] px-2 py-1 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open in Browser
+                          </button>
+                          <button
+                            type="button"
+                            disabled={verifyingBatch}
+                            onClick={() => void handleReverifyCaptcha()}
+                            className="inline-flex items-center gap-1 rounded bg-[var(--btn-primary-bg)] px-2 py-1 text-[10px] font-semibold text-[var(--btn-primary-fg)] hover:bg-[var(--btn-primary-hover)] disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${verifyingBatch ? "animate-spin" : ""}`}
+                            />
+                            Re-Verify ({captchaLinks.length})
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Collapsible Browser Session / Cookie Sync Panel */}
+                  <div className="rounded border border-[var(--border)] bg-[var(--bg-surface)]">
+                    <button
+                      type="button"
+                      onClick={() => setShowSessionPanel((s) => !s)}
+                      className="flex w-full items-center justify-between px-2.5 py-1.5 text-[10px] font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Cookie className="h-3 w-3 text-[var(--text-muted)]" />
+                        Browser Session / Cookies
+                        {domainSessions.length > 0 && (
+                          <span className="rounded bg-[var(--success-soft)] px-1.5 py-0.5 text-[9px] font-semibold text-[var(--success)]">
+                            {domainSessions.length} synced
+                          </span>
+                        )}
+                      </span>
+                      <span className="text-[10px] text-[var(--text-muted)]">
+                        {showSessionPanel ? "Hide" : "Configure"}
+                      </span>
+                    </button>
+                    {showSessionPanel && (
+                      <div className="space-y-2 border-t border-[var(--border)] p-2.5 text-[11px]">
+                        {domainSessions.length > 0 && (
+                          <div className="flex flex-wrap gap-1">
+                            {domainSessions.map((sess) => (
+                              <span
+                                key={sess.host}
+                                className="inline-flex items-center gap-1 rounded border border-[var(--success-border)] bg-[var(--success-soft)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--success)]"
+                              >
+                                <CheckCircle2 className="h-2.5 w-2.5" />
+                                {sess.host}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void api
+                                      .removeDomainSession(sess.host)
+                                      .then(setDomainSessions)
+                                  }
+                                  className="ml-0.5 opacity-70 hover:opacity-100"
+                                  title={`Clear session for ${sess.host}`}
+                                >
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                          <input
+                            type="text"
+                            value={manualCookie}
+                            onChange={(e) => setManualCookie(e.target.value)}
+                            placeholder="Cookie: cf_clearance=...; session=..."
+                            className={`${inputClass} font-mono text-[10px]`}
+                          />
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              value={manualUserAgent}
+                              onChange={(e) => setManualUserAgent(e.target.value)}
+                              placeholder="User-Agent (optional, match browser)"
+                              className={`${inputClass} flex-1 font-mono text-[10px]`}
+                            />
+                            <button
+                              type="button"
+                              disabled={savingSession || !primaryBatchHost}
+                              onClick={() => void handleSaveManualSession()}
+                              className="shrink-0 rounded-md border border-[var(--border-strong)] bg-[var(--bg-chrome)] px-2.5 py-1 text-[10px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                            >
+                              {savingSession ? "Saving..." : "Apply"}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {/* Category / Core vs Optional Filter Pills + Search + Part Range */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap gap-1">
@@ -1621,12 +1829,20 @@ export const AddDownloadModal: React.FC<Props> = ({
                                       )}
                                     </span>
                                   ) : v.needs_browser ? (
-                                    <span
-                                      className="inline-flex items-center gap-1 rounded border border-[var(--warn-border)] bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)]"
-                                      title={v.error ?? "CAPTCHA verification needed"}
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void api
+                                          .openUrlInBrowser(item.url)
+                                          .catch((err) => setError(String(err)));
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-[var(--warn-border)] bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)] hover:opacity-85"
+                                      title="Click to open in browser and complete verification"
                                     >
                                       CAPTCHA
-                                    </span>
+                                      <ExternalLink className="h-2.5 w-2.5" />
+                                    </button>
                                   ) : (
                                     <span
                                       className="inline-flex items-center gap-1 rounded border border-[var(--danger-border)] bg-[var(--danger-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--danger)]"

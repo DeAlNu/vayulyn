@@ -4,6 +4,7 @@ import type {
   AddDownloadPayload,
   BatchQueuePayload,
   DiskSpaceInfo,
+  DomainSession,
   DownloadEvent,
   DownloadRecord,
   EngineInfo,
@@ -80,6 +81,23 @@ export const api = {
   safeQuitApp: () => invoke<void>("safe_quit_app"),
   cancelShutdown: () => invoke<EngineInfo>("cancel_shutdown_command"),
   getSystemHealth: () => invoke<SystemHealthStatus>("get_system_health"),
+  openUrlInBrowser: (url: string) =>
+    invoke<void>("open_url_in_browser", { url }),
+  listDomainSessions: () => invoke<DomainSession[]>("list_domain_sessions"),
+  saveDomainSession: (
+    host: string,
+    cookie: string,
+    userAgent?: string,
+    referer?: string
+  ) =>
+    invoke<DomainSession[]>("save_domain_session", {
+      host,
+      cookie,
+      userAgent,
+      referer,
+    }),
+  removeDomainSession: (host: string) =>
+    invoke<DomainSession[]>("remove_domain_session", { host }),
   refreshDownloadLink: (downloadId: string, newUrl: string) =>
     invoke<void>("refresh_download_link", { downloadId, newUrl }),
   deleteDownload: (downloadId: string, deleteFiles: boolean) =>
@@ -175,6 +193,13 @@ export const api = {
   ): Promise<UnlistenFn> =>
     listen<SystemHealthStatus>("vayulyn://system-status", (evt) =>
       handler(evt.payload)
+    ),
+  onSessionSynced: (
+    handler: (payload: { host: string; cookie_count: number }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{ host: string; cookie_count: number }>(
+      "vayulyn://session-synced",
+      (evt) => handler(evt.payload)
     ),
 };
 

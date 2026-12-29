@@ -1175,3 +1175,267 @@ async fn e2e_pause_all_checkpoints_all_active_downloads_cleanly() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_html_error_page_mid_download_rejected_without_corrupting_file() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/game.part01.rar");
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Some((method, _path, _headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n";
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let body = "<html><body><h1>403 Limit Reached</h1></body></html>";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("html_mid_dl");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let mut req = DownloadRequest::new(&url);
+    req.max_connections = Some(1);
+    let rec = engine.add_download(req).await.expect("add");
+    let err = engine
+        .start_and_wait(&rec.id)
+        .await
+        .expect_err("must reject HTML error page instead of corrupting .rar");
+    assert!(matches!(err, VayulynError::UnexpectedHtmlResponse { .. }));
+    assert!(!rec.final_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_lying_range_server_downgrades_to_single_stream_and_matches_sha256() {
+    let payload = deterministic_payload(128 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/lying_range.bin");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, _path, _headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                // Deliberately ignore Range header on data GETs and always reply with 200 OK full body.
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                let _ = socket.write_all(&data).await;
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("lying_range");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let mut req = DownloadRequest::new(&url);
+    req.max_connections = Some(4);
+    let done = engine
+        .download_now(req)
+        .await
+        .expect("should downgrade to single stream and succeed");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert!(!done.supports_range);
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn e2e_domain_session_headers_propagate_to_verify_and_download() {
+    let payload = deterministic_payload(96 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+    let url = format!("{base}/protected1#Archive.part01.rar");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, path, raw_req)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                let has_cookie = raw_req
+                    .to_ascii_lowercase()
+                    .contains("cf_clearance=verified123");
+                if !has_cookie {
+                    let body =
+                        "<html><title>Just a moment...</title><div class=\"cf-turnstile\"></div></html>";
+                    let hdr = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(body.as_bytes()).await;
+                    }
+                    return;
+                }
+                if path.starts_with("/dl/") {
+                    if let Some((start, end)) = parse_range_header(&raw_req, total) {
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = socket.write_all(hdr.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = socket.write_all(slice).await;
+                        }
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(&data).await;
+                    }
+                } else {
+                    let html = format!(
+                        "<html><body><script>window.open(\"http://{addr}/dl/file1\", \"_self\");</script></body></html>"
+                    );
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(html.as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("domain_session");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    // Without synced session cookie, verify reports needs_browser (CAPTCHA).
+    let before = engine
+        .verify_batch_urls(
+            std::slice::from_ref(&url),
+            &std::collections::BTreeMap::new(),
+            2,
+            true,
+        )
+        .await;
+    assert_eq!(before.len(), 1);
+    assert!(!before[0].online);
+    assert!(before[0].needs_browser);
+
+    // Sync user's legitimate browser session for this host.
+    let mut sess_hdrs = std::collections::BTreeMap::new();
+    sess_hdrs.insert("Cookie".to_string(), "cf_clearance=verified123".to_string());
+    engine.set_domain_session(&addr.ip().to_string(), sess_hdrs);
+
+    // Both batch verification and download now succeed seamlessly!
+    let after = engine
+        .verify_batch_urls(
+            std::slice::from_ref(&url),
+            &std::collections::BTreeMap::new(),
+            2,
+            true,
+        )
+        .await;
+    assert!(after[0].online);
+    assert!(after[0].was_resolved);
+
+    let done = engine
+        .download_now(DownloadRequest::new(&url))
+        .await
+        .expect("download with synced session");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    let actual_sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+        .await
+        .expect("sha256");
+    assert_eq!(actual_sha, expected_sha);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_batch_verify_captcha_circuit_breaker_short_circuits_same_host() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let hits_srv = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let Some((method, _path, _raw_req)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let body =
+                    "<html><title>Just a moment...</title><div class=\"cf-turnstile\"></div></html>";
+                let hdr = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = socket.write_all(body.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("captcha_breaker");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let urls: Vec<String> = (1..=8)
+        .map(|i| format!("http://{addr}/id{i}#Pack.part{i:02}.rar"))
+        .collect();
+
+    let results = engine
+        .verify_batch_urls(&urls, &std::collections::BTreeMap::new(), 1, true)
+        .await;
+    assert_eq!(results.len(), 8);
+    assert!(results.iter().all(|r| r.needs_browser && !r.online));
+    assert!(
+        hits.load(Ordering::SeqCst) <= 4,
+        "circuit-breaker should stop hammering host after 3 CAPTCHAs, got {} hits",
+        hits.load(Ordering::SeqCst)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

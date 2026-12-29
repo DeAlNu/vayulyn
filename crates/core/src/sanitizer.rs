@@ -65,13 +65,48 @@ pub fn sanitize_filename(raw: &str) -> String {
         trimmed.to_string()
     };
 
-    // 5. Enforce a safe filename length budget (200 chars leaves room for directory paths).
-    truncate_preserving_extension(&safe, 200)
+    // 5. Enforce a Windows MAX_PATH-safe filename length budget (140 chars leaves plenty of room
+    // for nested package subfolders + `.a1b2c3d4.vayulyn.part` suffix under 260-char MAX_PATH).
+    truncate_preserving_extension(&safe, 140)
+}
+
+fn find_compound_extension(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    for suffix in [".tar.gz", ".tar.xz", ".tar.zst", ".tar.bz2", ".7z.001"] {
+        if lower.ends_with(suffix) {
+            return Some(&name[name.len() - suffix.len()..]);
+        }
+    }
+    // Preserve multi-part archive suffixes like `.part01.rar`, `.part123.rar`, `.part01.zip`, `.part01.7z`
+    for archive_ext in [".rar", ".zip", ".7z"] {
+        if lower.ends_with(archive_ext) {
+            let before_lower = &lower[..lower.len() - archive_ext.len()];
+            if let Some(dot_idx) = before_lower.rfind(".part") {
+                let digits = &before_lower[dot_idx + 5..];
+                if !digits.is_empty()
+                    && digits.len() <= 5
+                    && digits.chars().all(|c| c.is_ascii_digit())
+                {
+                    return Some(&name[dot_idx..]);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn truncate_preserving_extension(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         return name.to_string();
+    }
+
+    if let Some(compound) = find_compound_extension(name) {
+        let comp_len = compound.chars().count();
+        if max_chars > comp_len + 1 {
+            let stem_budget = max_chars - comp_len;
+            let truncated_stem: String = name.chars().take(stem_budget).collect();
+            return format!("{truncated_stem}{compound}");
+        }
     }
 
     if let Some((stem, ext)) = name.rsplit_once('.') {
@@ -119,5 +154,21 @@ mod tests {
         assert_eq!(sanitize_filename(""), DEFAULT_FALLBACK_FILENAME);
         assert_eq!(sanitize_filename("..."), DEFAULT_FALLBACK_FILENAME);
         assert_eq!(sanitize_filename("../.."), DEFAULT_FALLBACK_FILENAME);
+    }
+
+    #[test]
+    fn truncates_long_multipart_filename_preserving_part_extension() {
+        let long = format!("{}.part42.rar", "A".repeat(180));
+        let sanitized = sanitize_filename(&long);
+        assert!(sanitized.chars().count() <= 140);
+        assert!(
+            sanitized.ends_with(".part42.rar"),
+            "expected compound .part42.rar suffix to be preserved, got: {sanitized}"
+        );
+
+        let tar = format!("{}.tar.zst", "B".repeat(180));
+        let sanitized_tar = sanitize_filename(&tar);
+        assert!(sanitized_tar.chars().count() <= 140);
+        assert!(sanitized_tar.ends_with(".tar.zst"));
     }
 }

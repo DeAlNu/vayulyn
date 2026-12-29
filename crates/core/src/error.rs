@@ -62,6 +62,17 @@ pub enum VayulynError {
 
     #[error("connection stalled with no progress for {seconds}s")]
     Stalled { seconds: u64 },
+
+    #[error("server ignored byte-range request; falling back to single-stream")]
+    RangeNotSupported,
+
+    #[error(
+        "server returned an HTML page instead of binary file data for {url} (session expired or verification required)"
+    )]
+    UnexpectedHtmlResponse { url: String },
+
+    #[error("downloaded file size mismatch: expected {expected} bytes, got {actual} bytes")]
+    TruncatedFile { expected: u64, actual: u64 },
 }
 
 impl VayulynError {
@@ -89,6 +100,8 @@ pub fn is_transient_error_message(msg: &str) -> bool {
         "remote file changed",
         "invalid url",
         "captcha",
+        "browser verification",
+        "html page instead of binary",
         "link expired",
         "unauthorized",
         "http error 400",

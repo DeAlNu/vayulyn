@@ -309,6 +309,7 @@ export default function App() {
     let unlistenLog: (() => void) | undefined;
     let unlistenCloseConfirm: (() => void) | undefined;
     let unlistenSystemStatus: (() => void) | undefined;
+    let unlistenSessionSynced: (() => void) | undefined;
 
     void api
       .onEvent((evt: DownloadEvent) => {
@@ -465,6 +466,17 @@ export default function App() {
         unlistenSystemStatus = fn;
       });
 
+    void api
+      .onSessionSynced(({ host, cookie_count }) => {
+        if (!mounted) return;
+        notify(
+          `Browser session synced for ${host} (${cookie_count} cookies). You can now Resume or Re-Verify.`
+        );
+      })
+      .then((fn) => {
+        unlistenSessionSynced = fn;
+      });
+
     return () => {
       mounted = false;
       window.removeEventListener("error", onWindowError);
@@ -477,6 +489,7 @@ export default function App() {
       if (unlistenLog) unlistenLog();
       if (unlistenCloseConfirm) unlistenCloseConfirm();
       if (unlistenSystemStatus) unlistenSystemStatus();
+      if (unlistenSessionSynced) unlistenSessionSynced();
     };
   }, []);
 
@@ -829,7 +842,7 @@ export default function App() {
             </span>
           </div>
           <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-            v{engineInfo?.version ?? "0.9.2"}
+            v{engineInfo?.version ?? "0.10.0"}
           </span>
         </div>
 
@@ -1387,6 +1400,27 @@ export default function App() {
                                 title={t.actions.refreshLink}
                               >
                                 <RefreshCw className="h-3.5 w-3.5" />
+                              </RowIconBtn>
+                            )}
+
+                            {(dl.status === "link_expired" ||
+                              Boolean(
+                                dl.error_message &&
+                                  /captcha|browser verification|403|html page/i.test(
+                                    dl.error_message
+                                  )
+                              )) && (
+                              <RowIconBtn
+                                onClick={() =>
+                                  void api
+                                    .openUrlInBrowser(
+                                      dl.referrer_page_url || dl.url
+                                    )
+                                    .catch((err) => notify(String(err)))
+                                }
+                                title="Open in browser to verify / refresh session"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
                               </RowIconBtn>
                             )}
 

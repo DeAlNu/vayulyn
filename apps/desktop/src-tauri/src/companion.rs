@@ -2,12 +2,13 @@
 //! Manifest V3 browser extension and `vayulyn-native-host`.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use vayulyn_core::{DownloadEngine, DownloadRequest};
+use vayulyn_core::{DomainSession, DownloadEngine, DownloadRequest};
 
 use crate::diagnostics::DiagnosticsLogger;
 
@@ -54,6 +55,37 @@ pub struct InterceptPayload {
 #[derive(Debug, Deserialize)]
 struct BatchPayload {
     raw_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionSyncPayload {
+    host: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    cookie_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct SessionSyncedEvent {
+    host: String,
+    cookie_count: usize,
+}
+
+pub fn save_domain_sessions(path: &Path, sessions: &[DomainSession]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(sessions) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub fn load_domain_sessions(path: &Path) -> Vec<DomainSession> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 fn bring_window_to_front(app: &AppHandle) {
@@ -124,6 +156,7 @@ pub fn spawn_companion_bridge(
     engine: DownloadEngine,
     app_handle: AppHandle,
     logger: DiagnosticsLogger,
+    sessions_path: PathBuf,
 ) {
     tauri::async_runtime::spawn(async move {
         let Ok(listener) = TcpListener::bind(("127.0.0.1", COMPANION_PORT)).await else {
@@ -143,6 +176,7 @@ pub fn spawn_companion_bridge(
             let eng = engine.clone();
             let app = app_handle.clone();
             let log = logger.clone();
+            let sess_path = sessions_path.clone();
             tauri::async_runtime::spawn(async move {
                 let Some((method, path, body_str)) = read_full_http_request(&mut socket).await
                 else {
@@ -169,6 +203,52 @@ pub fn spawn_companion_bridge(
                 if method == "POST" && path == "/api/v1/focus" {
                     bring_window_to_front(&app);
                     write_json(&mut socket, 200, r#"{"ok":true,"focused":true}"#).await;
+                    return;
+                }
+
+                if method == "POST" && path == "/api/v1/session" {
+                    match serde_json::from_str::<SessionSyncPayload>(body_str.trim()) {
+                        Ok(payload) => {
+                            let host = payload.host.trim().to_ascii_lowercase();
+                            let cookie_count = payload.cookie_count.unwrap_or_else(|| {
+                                payload
+                                    .headers
+                                    .get("Cookie")
+                                    .map_or(0, |c| c.split(';').filter(|p| !p.trim().is_empty()).count())
+                            });
+                            eng.set_domain_session(&host, payload.headers);
+                            let saved = eng.list_domain_sessions();
+                            save_domain_sessions(&sess_path, &saved);
+                            log.info(
+                                "session",
+                                format!(
+                                    "Synced browser session for {host} ({cookie_count} cookie(s))"
+                                ),
+                            );
+                            let _ = app.emit(
+                                "vayulyn://session-synced",
+                                SessionSyncedEvent {
+                                    host: host.clone(),
+                                    cookie_count,
+                                },
+                            );
+                            let _ = app.emit(
+                                "vayulyn://toast",
+                                format!(
+                                    "Synced browser session for {host} ({cookie_count} cookies) — ready to verify & download."
+                                ),
+                            );
+                            write_json(&mut socket, 200, r#"{"ok":true}"#).await;
+                        }
+                        Err(err) => {
+                            let out = serde_json::json!({
+                                "ok": false,
+                                "error": format!("invalid session payload: {err}"),
+                            })
+                            .to_string();
+                            write_json(&mut socket, 400, &out).await;
+                        }
+                    }
                     return;
                 }
 

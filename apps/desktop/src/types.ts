@@ -167,6 +167,12 @@ export interface SystemHealthStatus {
   pending_auto_retries: number;
 }
 
+export interface DomainSession {
+  host: string;
+  headers: Record<string, string>;
+  updated_at: string;
+}
+
 export interface SidecarStatus {
   ffmpeg_available: boolean;
   ytdlp_available: boolean;
@@ -247,6 +253,7 @@ export interface BatchQueuePayload {
   max_connections_per_file?: number;
   speed_limit_bps_per_file?: number;
   duplicate_policy?: DuplicatePolicy;
+  headers?: Record<string, string>;
   start_immediately: boolean;
 }
 
