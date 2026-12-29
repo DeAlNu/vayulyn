@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -14,6 +15,7 @@ use crate::diagnostics::DiagnosticsLogger;
 
 pub const COMPANION_PORT: u16 = 47_892;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+static INTERCEPT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Attempts to focus an already-running Vayulyn instance via the loopback bridge.
 /// Returns `true` if another instance responded `200 OK` (so this process should exit).
@@ -43,6 +45,8 @@ pub fn try_focus_existing_instance() -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterceptPayload {
+    #[serde(default)]
+    pub intercept_id: Option<String>,
     pub url: String,
     pub filename: Option<String>,
     pub referrer_page_url: Option<String>,
@@ -324,8 +328,14 @@ pub fn spawn_companion_bridge(
                             // Default IDM-style behavior: surface Vayulyn confirmation dialog with
                             // URL, filename, cookies, and auto-probe unless Silent Mode is enabled.
                             if !payload.silent && path == "/api/v1/intercept" {
+                                let seq = INTERCEPT_SEQ.fetch_add(1, Ordering::Relaxed);
+                                let ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_or(0, |d| d.as_millis());
+                                let mut enriched = payload;
+                                enriched.intercept_id = Some(format!("int-{ms}-{seq}"));
                                 bring_window_to_front(&app);
-                                let _ = app.emit("vayulyn://intercept-download", &payload);
+                                let _ = app.emit("vayulyn://intercept-download", &enriched);
                                 write_json(
                                     &mut socket,
                                     200,

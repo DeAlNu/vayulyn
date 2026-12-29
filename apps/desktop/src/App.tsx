@@ -42,10 +42,12 @@ import {
   formatTimestamp,
 } from "./api";
 import { AddDownloadModal } from "./components/AddDownloadModal";
+import { InterceptQueueModal } from "./components/InterceptQueueModal";
 import { RefreshLinkModal } from "./components/RefreshLinkModal";
 import { SegmentBar } from "./components/SegmentBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { SpeedSparkline } from "./components/SpeedSparkline";
+import { translateError } from "./errorDiagnostics";
 import { translations, type Locale } from "./i18n";
 import type {
   AddDownloadPayload,
@@ -54,6 +56,7 @@ import type {
   DownloadRecord,
   EngineInfo,
   EngineSettingsPayload,
+  InterceptItem,
   LogEntry,
   LogLevel,
   Segment,
@@ -128,10 +131,29 @@ export default function App() {
   const [speedHistory, setSpeedHistory] = useState<Record<string, number[]>>(
     {}
   );
+  const [rawSpeedHistory, setRawSpeedHistory] = useState<
+    Record<string, number[]>
+  >({});
+  const [globalSpeedHistory, setGlobalSpeedHistory] = useState<number[]>([]);
   const [savedSegments, setSavedSegments] = useState<Record<string, Segment[]>>(
     {}
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const lastClickedIdxRef = useRef<number | null>(null);
+  const [interceptQueue, setInterceptQueue] = useState<InterceptItem[]>([]);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    record: DownloadRecord;
+  } | null>(null);
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteWithFiles, setBulkDeleteWithFiles] = useState(false);
+  const [chartMode, setChartMode] = useState<"auto" | "global" | "selected">(
+    "auto"
+  );
+  const engineInfoRef = useRef<EngineInfo | null>(null);
+  const liveSpeedRef = useRef(0);
   const [category, setCategory] = useState<CategoryKey>("all");
   const [sortBy, setSortBy] = useState<SortKey>("newest");
   const [search, setSearch] = useState("");
@@ -190,6 +212,30 @@ export default function App() {
     }
   }, [darkMode]);
 
+  useEffect(() => {
+    engineInfoRef.current = engineInfo;
+  }, [engineInfo]);
+
+  // Continuous 500ms global throughput sampler so the Speed Graph is ALWAYS alive from second 0.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const spd = liveSpeedRef.current;
+      setGlobalSpeedHistory((prev) => {
+        if (spd === 0 && prev.length === 0) return prev;
+        return [...prev.slice(-119), spd];
+      });
+    }, 500);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Dismiss row context menu on outside click
+  useEffect(() => {
+    if (!contextMenu) return;
+    const dismiss = () => setContextMenu(null);
+    window.addEventListener("click", dismiss);
+    return () => window.removeEventListener("click", dismiss);
+  }, [contextMenu]);
+
   // Queue Scheduler ticker
   useEffect(() => {
     if (!scheduledTime) return;
@@ -220,6 +266,14 @@ export default function App() {
         setRefreshTarget(null);
         setDeleteTarget(null);
         setCloseConfirmCount(null);
+        setContextMenu(null);
+        setBulkDeleteOpen(false);
+        setSelectedIds(new Set());
+        return;
+      }
+      if (!inEditable && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        setSelectedIds(new Set(downloads.map((d) => d.id)));
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
@@ -340,7 +394,12 @@ export default function App() {
             setLiveProgress((prev) => ({ ...prev, [evt.download_id]: evt }));
             setSpeedHistory((prev) => {
               const next = [...(prev[evt.download_id] ?? []), evt.speed_bps];
-              return { ...prev, [evt.download_id]: next.slice(-30) };
+              return { ...prev, [evt.download_id]: next.slice(-120) };
+            });
+            setRawSpeedHistory((prev) => {
+              const rawVal = evt.raw_speed_bps ?? evt.speed_bps;
+              const next = [...(prev[evt.download_id] ?? []), rawVal];
+              return { ...prev, [evt.download_id]: next.slice(-120) };
             });
             setDownloads((prev) =>
               prev.map((d) =>
@@ -399,15 +458,75 @@ export default function App() {
     void api
       .onInterceptDownload((payload) => {
         if (!mounted) return;
-        setAddInitialTab("direct");
-        setAddInitialUrl(payload.url);
-        setAddInitialFilename(payload.filename ?? "");
-        setAddInitialReferrer(payload.referrer_page_url ?? "");
-        setAddInitialHeaders(payload.headers);
-        setAddInitialBatchText("");
-        setAddAutoProbe(true);
-        setAddModalKey((k) => k + 1);
-        setShowAdd(true);
+        const interceptId =
+          payload.intercept_id ??
+          `int-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const info = engineInfoRef.current;
+        const defaultSaveDir = info?.default_download_dir ?? "";
+        const preDl = info?.pre_download_on_dialog ?? true;
+        const guessedName =
+          payload.filename?.trim() ||
+          (() => {
+            try {
+              const u = new URL(payload.url);
+              return (
+                decodeURIComponent(u.pathname.split("/").pop() || "") ||
+                "download.bin"
+              );
+            } catch {
+              return "download.bin";
+            }
+          })();
+
+        const entry: InterceptItem = {
+          interceptId,
+          url: payload.url,
+          filename: guessedName,
+          saveDir: defaultSaveDir,
+          referrerPageUrl: payload.referrer_page_url ?? undefined,
+          headers: payload.headers ?? {},
+          prestarting: preDl,
+        };
+
+        // Append cleanly to Multi-Popup Stack (NEVER overwrites previous popups like single modal did!)
+        setInterceptQueue((prev) => [...prev, entry]);
+
+        if (preDl) {
+          void api
+            .prestartInterceptDownload({
+              url: payload.url,
+              save_dir: defaultSaveDir || undefined,
+              filename: payload.filename ?? undefined,
+              referrer_page_url: payload.referrer_page_url ?? undefined,
+              headers: payload.headers ?? {},
+            })
+            .then((rec) => {
+              if (!mounted) return;
+              setInterceptQueue((prev) =>
+                prev.map((it) =>
+                  it.interceptId === interceptId
+                    ? {
+                        ...it,
+                        downloadId: rec.id,
+                        filename: rec.filename,
+                        saveDir: rec.save_dir,
+                        prestarting: false,
+                      }
+                    : it
+                )
+              );
+            })
+            .catch((err) => {
+              if (!mounted) return;
+              setInterceptQueue((prev) =>
+                prev.map((it) =>
+                  it.interceptId === interceptId
+                    ? { ...it, prestarting: false, error: String(err) }
+                    : it
+                )
+              );
+            });
+        }
       })
       .then((fn) => {
         unlistenIntercept = fn;
@@ -639,6 +758,205 @@ export default function App() {
     [downloads, liveProgress]
   );
 
+  useEffect(() => {
+    liveSpeedRef.current = totalLiveSpeed;
+  }, [totalLiveSpeed]);
+
+  const recordsById = useMemo(() => {
+    const map: Record<string, DownloadRecord> = {};
+    for (const d of downloads) map[d.id] = d;
+    return map;
+  }, [downloads]);
+
+  const handleUpdateInterceptItem = (
+    interceptId: string,
+    patch: Partial<InterceptItem>
+  ) => {
+    setInterceptQueue((prev) =>
+      prev.map((it) =>
+        it.interceptId === interceptId ? { ...it, ...patch } : it
+      )
+    );
+  };
+
+  const handleCommitInterceptOne = async (
+    item: InterceptItem,
+    startNow: boolean
+  ) => {
+    try {
+      if (item.downloadId) {
+        await api.commitInterceptDownload(
+          item.downloadId,
+          item.saveDir,
+          item.filename,
+          startNow
+        );
+      } else if (startNow) {
+        await api.addAndStartDownload({
+          url: item.url,
+          save_dir: item.saveDir || undefined,
+          filename: item.filename || undefined,
+          referrer_page_url: item.referrerPageUrl,
+          headers: item.headers,
+        });
+      }
+      setInterceptQueue((prev) =>
+        prev.filter((it) => it.interceptId !== item.interceptId)
+      );
+      notify(
+        startNow
+          ? `Confirmed download: ${item.filename}`
+          : `Queued for later: ${item.filename}`
+      );
+    } catch (err) {
+      handleUpdateInterceptItem(item.interceptId, { error: String(err) });
+    }
+  };
+
+  const handleCancelInterceptOne = async (item: InterceptItem) => {
+    try {
+      if (item.downloadId) {
+        await api.cancelInterceptDownload(item.downloadId);
+      }
+    } catch {
+      // ignore if already removed
+    }
+    setInterceptQueue((prev) =>
+      prev.filter((it) => it.interceptId !== item.interceptId)
+    );
+  };
+
+  const handleCommitInterceptAll = async (startNow: boolean) => {
+    const snapshot = [...interceptQueue];
+    for (const it of snapshot) {
+      await handleCommitInterceptOne(it, startNow);
+    }
+  };
+
+  const handleCancelInterceptAll = async () => {
+    const snapshot = [...interceptQueue];
+    for (const it of snapshot) {
+      await handleCancelInterceptOne(it);
+    }
+  };
+
+  const toggleRowCheck = (id: string, idx: number, shiftKey: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdxRef.current !== null) {
+        const lo = Math.min(lastClickedIdxRef.current, idx);
+        const hi = Math.max(lastClickedIdxRef.current, idx);
+        for (let i = lo; i <= hi; i++) {
+          const item = filteredDownloads[i];
+          if (item) next.add(item.id);
+        }
+      } else if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+    lastClickedIdxRef.current = idx;
+  };
+
+  const handleQuickSelect = (
+    mode: "all" | "active" | "completed" | "failed" | "invert" | "none"
+  ) => {
+    if (mode === "none") {
+      setSelectedIds(new Set());
+      return;
+    }
+    if (mode === "all") {
+      setSelectedIds(new Set(filteredDownloads.map((d) => d.id)));
+      return;
+    }
+    if (mode === "active") {
+      setSelectedIds(
+        new Set(
+          filteredDownloads
+            .filter((d) =>
+              ["queued", "probing", "downloading", "verifying"].includes(
+                d.status
+              )
+            )
+            .map((d) => d.id)
+        )
+      );
+      return;
+    }
+    if (mode === "completed") {
+      setSelectedIds(
+        new Set(
+          filteredDownloads
+            .filter((d) => d.status === "completed")
+            .map((d) => d.id)
+        )
+      );
+      return;
+    }
+    if (mode === "failed") {
+      setSelectedIds(
+        new Set(
+          filteredDownloads
+            .filter((d) =>
+              ["failed", "paused", "link_expired"].includes(d.status)
+            )
+            .map((d) => d.id)
+        )
+      );
+      return;
+    }
+    if (mode === "invert") {
+      setSelectedIds((prev) => {
+        const next = new Set<string>();
+        for (const d of filteredDownloads) {
+          if (!prev.has(d.id)) next.add(d.id);
+        }
+        return next;
+      });
+    }
+  };
+
+  const handleConfirmBulkDelete = async () => {
+    const ids = Array.from(selectedIds);
+    setBulkDeleteOpen(false);
+    try {
+      const removed = await api.deleteDownloadsBulk(ids, bulkDeleteWithFiles);
+      setSelectedIds(new Set());
+      notify(
+        bulkDeleteWithFiles
+          ? `Deleted ${removed} item(s) and their files from disk.`
+          : `Removed ${removed} item(s) from history (files kept on disk).`
+      );
+    } catch (err) {
+      notify(`Bulk delete failed: ${String(err)}`);
+    }
+  };
+
+  const handleCopySelectedUrls = async () => {
+    const urls = downloads
+      .filter((d) => selectedIds.has(d.id))
+      .map((d) => d.url)
+      .join("\n");
+    if (!urls) return;
+    try {
+      await navigator.clipboard.writeText(urls);
+      notify(`Copied ${selectedIds.size} URL(s) to clipboard.`);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRedownload = async (dl: DownloadRecord) => {
+    try {
+      await api.redownloadItem(dl.id);
+      notify(`Redownloading from scratch: ${dl.filename}`);
+    } catch (err) {
+      notify(`Redownload failed: ${String(err)}`);
+    }
+  };
+
   const handleAdd = async (payload: AddDownloadPayload) => {
     const rec = await api.addAndStartDownload(payload);
     setSelectedId(rec.id);
@@ -842,7 +1160,7 @@ export default function App() {
             </span>
           </div>
           <span className="tabular-nums font-mono text-[10px] text-[var(--text-muted)]">
-            v{engineInfo?.version ?? "0.10.0"}
+            v{engineInfo?.version ?? "0.11.0"}
           </span>
         </div>
 
@@ -1172,6 +1490,86 @@ export default function App() {
           </div>
         )}
 
+        {selectedIds.size > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--bg-selected)] px-4 py-1.5 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="tabular-nums font-semibold text-[var(--text-primary)]">
+                {selectedIds.size} selected
+              </span>
+              <select
+                value=""
+                onChange={(e) => {
+                  const v = e.target.value as
+                    | "all"
+                    | "active"
+                    | "completed"
+                    | "failed"
+                    | "invert"
+                    | "none";
+                  if (v) handleQuickSelect(v);
+                }}
+                className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] outline-none"
+              >
+                <option value="">Quick select...</option>
+                <option value="all">Select All Visible</option>
+                <option value="active">Select Active / Queued</option>
+                <option value="completed">Select Completed</option>
+                <option value="failed">Select Failed / Paused</option>
+                <option value="invert">Invert Selection</option>
+                <option value="none">Clear Selection</option>
+              </select>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  void api
+                    .resumeDownloadsBulk(Array.from(selectedIds))
+                    .then((n) => notify(`Resumed ${n} selected item(s).`))
+                }
+                className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              >
+                Resume
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void api
+                    .pauseDownloadsBulk(Array.from(selectedIds))
+                    .then((n) => notify(`Paused ${n} selected item(s).`))
+                }
+                className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              >
+                Pause
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopySelectedUrls()}
+                className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              >
+                Copy URLs
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkDeleteWithFiles(false);
+                  setBulkDeleteOpen(true);
+                }}
+                className="rounded border border-[var(--danger-border)] bg-[var(--danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)] hover:opacity-90"
+              >
+                Remove / Delete ({selectedIds.size})
+              </button>
+              <button
+                type="button"
+                onClick={() => setSelectedIds(new Set())}
+                className="px-1.5 py-0.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                Clear
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Transfer List Viewport */}
         <main className="flex min-h-0 flex-1 flex-col">
           <div className="flex-1 overflow-y-auto bg-[var(--bg-canvas)]">
@@ -1220,7 +1618,21 @@ export default function App() {
               <div>
                 {/* Crisp Sticky Column Header */}
                 <div className="sticky top-0 z-10 grid grid-cols-12 items-center gap-3 border-b border-[var(--border)] bg-[var(--bg-chrome)] px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                  <div className="col-span-5">File</div>
+                  <div className="col-span-5 flex items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={
+                        filteredDownloads.length > 0 &&
+                        filteredDownloads.every((d) => selectedIds.has(d.id))
+                      }
+                      onChange={(e) =>
+                        handleQuickSelect(e.target.checked ? "all" : "none")
+                      }
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      title="Select all visible downloads"
+                    />
+                    <span>File</span>
+                  </div>
                   <div className="col-span-3">Progress</div>
                   <div className="col-span-2 text-right">Speed / ETA</div>
                   <div className="col-span-2 text-right">Actions</div>
@@ -1228,10 +1640,11 @@ export default function App() {
 
                 {/* High-Density Hairline Transfer Rows */}
                 <div className="divide-y divide-[var(--border)]">
-                  {filteredDownloads.map((dl) => {
+                  {filteredDownloads.map((dl, rowIdx) => {
                     const prog = liveProgress[dl.id];
                     const segs = prog?.segments ?? savedSegments[dl.id] ?? [];
                     const isSelected = dl.id === selectedId;
+                    const isChecked = selectedIds.has(dl.id);
                     const isZip = dl.filename.toLowerCase().endsWith(".zip");
                     const isFailed =
                       dl.status === "failed" || dl.status === "link_expired";
@@ -1248,9 +1661,23 @@ export default function App() {
                     return (
                       <div
                         key={dl.id}
-                        onClick={() => setSelectedId(dl.id)}
+                        onClick={(e) => {
+                          setSelectedId(dl.id);
+                          if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                            toggleRowCheck(dl.id, rowIdx, e.shiftKey);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setSelectedId(dl.id);
+                          setContextMenu({
+                            x: Math.min(e.clientX, window.innerWidth - 220),
+                            y: Math.min(e.clientY, window.innerHeight - 320),
+                            record: dl,
+                          });
+                        }}
                         className={`group cursor-pointer px-4 py-2.5 transition-colors ${
-                          isSelected
+                          isSelected || isChecked
                             ? "bg-[var(--bg-selected)]"
                             : "bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]"
                         }`}
@@ -1258,6 +1685,16 @@ export default function App() {
                         <div className="grid grid-cols-12 items-center gap-3">
                           {/* File & Status */}
                           <div className="col-span-5 flex min-w-0 items-center gap-2.5">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleRowCheck(dl.id, rowIdx, e.shiftKey);
+                              }}
+                              onChange={() => {}}
+                              className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                            />
                             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--bg-chrome)]">
                               <FileTypeIcon filename={dl.filename} />
                             </div>
@@ -1790,6 +2227,61 @@ export default function App() {
                                   </span>
                                 </div>
                               </div>
+
+                              {selected.error_message && (() => {
+                                const diag = translateError(selected.error_message, locale);
+                                return (
+                                  <div
+                                    className="rounded-md border px-3 py-2 text-xs"
+                                    style={{
+                                      borderColor:
+                                        diag.severity === "warn"
+                                          ? "var(--warn-border)"
+                                          : "var(--danger-border)",
+                                      backgroundColor:
+                                        diag.severity === "warn"
+                                          ? "var(--warn-soft)"
+                                          : "var(--danger-soft)",
+                                    }}
+                                  >
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="font-semibold text-[var(--text-primary)]">
+                                        [{diag.code}] {diag.title}
+                                      </div>
+                                      <div className="flex items-center gap-1.5">
+                                        {diag.canOpenBrowser && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void api.openUrlInBrowser(
+                                                selected.referrer_page_url ||
+                                                  selected.url
+                                              )
+                                            }
+                                            className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                                          >
+                                            Open in Browser
+                                          </button>
+                                        )}
+                                        {diag.canRetry && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void api.resumeDownload(selected.id)
+                                            }
+                                            className="rounded bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--btn-primary-fg)]"
+                                          >
+                                            Retry Now
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    <div className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                                      {diag.explanation} <strong>Fix:</strong> {diag.fix}
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </div>
                           )}
 
@@ -1875,29 +2367,82 @@ export default function App() {
                             </div>
                           )}
 
-                          {inspectorTab === "graph" && (
-                            <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-3">
-                              <div className="md:col-span-2">
-                                <SpeedSparkline samples={selSamples} />
+                          {inspectorTab === "graph" && (() => {
+                            const effectiveMode: "global" | "selected" =
+                              chartMode === "auto"
+                                ? selected?.status === "downloading" &&
+                                  selSamples.length > 0
+                                  ? "selected"
+                                  : "global"
+                                : chartMode;
+                            const graphSamples =
+                              effectiveMode === "global"
+                                ? globalSpeedHistory
+                                : selSamples;
+                            const graphRaw =
+                              effectiveMode === "selected"
+                                ? (rawSpeedHistory[selected?.id ?? ""] ?? [])
+                                : undefined;
+                            const gCur =
+                              effectiveMode === "global"
+                                ? totalLiveSpeed
+                                : currentSpeed;
+                            const gAvg =
+                              graphSamples.length > 0
+                                ? Math.round(
+                                    graphSamples.reduce((a, b) => a + b, 0) /
+                                      graphSamples.length
+                                  )
+                                : avgSpeed;
+                            const gPeak = Math.max(
+                              0,
+                              ...graphSamples,
+                              effectiveMode === "selected" ? peakSpeed : 0
+                            );
+                            return (
+                              <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-4">
+                                <div className="md:col-span-3">
+                                  <SpeedSparkline
+                                    samples={graphSamples}
+                                    rawSamples={graphRaw}
+                                    mode={effectiveMode}
+                                    onChangeMode={(m) => setChartMode(m)}
+                                    label={
+                                      effectiveMode === "global"
+                                        ? `All Active Transfers (${categoryCounts.active})`
+                                        : selected?.filename
+                                    }
+                                    retryCount={
+                                      effectiveMode === "selected"
+                                        ? (selProg?.retry_count ?? 0)
+                                        : 0
+                                    }
+                                    activeConnections={
+                                      effectiveMode === "selected"
+                                        ? activeConns
+                                        : undefined
+                                    }
+                                  />
+                                </div>
+                                <div className="grid grid-cols-3 gap-2 md:grid-cols-1">
+                                  <MetricBox
+                                    label="Current Speed"
+                                    value={`${formatBytes(gCur)}/s`}
+                                    accent="var(--accent)"
+                                  />
+                                  <MetricBox
+                                    label="Average Speed"
+                                    value={`${formatBytes(gAvg)}/s`}
+                                    accent="var(--success)"
+                                  />
+                                  <MetricBox
+                                    label="Peak Speed"
+                                    value={`${formatBytes(gPeak)}/s`}
+                                  />
+                                </div>
                               </div>
-                              <div className="grid grid-cols-3 gap-2 md:grid-cols-1">
-                                <MetricBox
-                                  label="Current Speed"
-                                  value={`${formatBytes(currentSpeed)}/s`}
-                                  accent="var(--accent)"
-                                />
-                                <MetricBox
-                                  label="Average Speed"
-                                  value={`${formatBytes(avgSpeed)}/s`}
-                                  accent="var(--success)"
-                                />
-                                <MetricBox
-                                  label="Peak Speed"
-                                  value={`${formatBytes(peakSpeed)}/s`}
-                                />
-                              </div>
-                            </div>
-                          )}
+                            );
+                          })()}
                         </>
                       )}
                     </div>
@@ -1955,6 +2500,186 @@ export default function App() {
           onResetOptimal={handleResetOptimal}
           onClose={() => setShowSettings(false)}
         />
+      )}
+
+      {interceptQueue.length > 0 && (
+        <InterceptQueueModal
+          items={interceptQueue}
+          recordsById={recordsById}
+          progressById={liveProgress}
+          onUpdateItem={handleUpdateInterceptItem}
+          onCommitOne={handleCommitInterceptOne}
+          onCancelOne={handleCancelInterceptOne}
+          onCommitAll={handleCommitInterceptAll}
+          onCancelAll={handleCancelInterceptAll}
+        />
+      )}
+
+      {bulkDeleteOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "var(--backdrop)" }}
+        >
+          <div className="w-full max-w-md rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-5 shadow-xl">
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              Remove {selectedIds.size} Selected Download(s)?
+            </h3>
+            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+              Choose whether to remove entries only from Vayulyn history or also delete the actual files on disk.
+            </p>
+            <label className="mt-3 flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <input
+                type="checkbox"
+                checked={bulkDeleteWithFiles}
+                onChange={(e) => setBulkDeleteWithFiles(e.target.checked)}
+                className="accent-[var(--danger)]"
+              />
+              <span>Also delete downloaded / partial files from disk</span>
+            </label>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBulkDeleteOpen(false)}
+                className="rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+              >
+                {t.actions.cancel}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmBulkDelete()}
+                className="rounded-md px-3 py-1.5 text-xs font-medium text-white hover:opacity-90"
+                style={{ backgroundColor: "var(--danger)" }}
+              >
+                {bulkDeleteWithFiles
+                  ? `Delete Files & History (${selectedIds.size})`
+                  : `Remove History Only (${selectedIds.size})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {contextMenu && (
+        <div
+          className="fixed z-50 w-52 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] py-1 text-xs shadow-lg"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {contextMenu.record.status === "downloading" ? (
+            <button
+              type="button"
+              onClick={() => {
+                void api.pauseDownload(contextMenu.record.id);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            >
+              <Pause className="h-3.5 w-3.5" /> Pause
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                void api.resumeDownload(contextMenu.record.id);
+                setContextMenu(null);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+            >
+              <Play className="h-3.5 w-3.5" /> Resume / Start
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              void handleRedownload(contextMenu.record);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Redownload from 0%
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRefreshTarget(contextMenu.record);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <Globe className="h-3.5 w-3.5" /> Refresh Link
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void api.openUrlInBrowser(
+                contextMenu.record.referrer_page_url || contextMenu.record.url
+              );
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <ExternalLink className="h-3.5 w-3.5" /> Open in Browser
+          </button>
+          {contextMenu.record.status === "completed" && (
+            <>
+              <div className="my-1 border-t border-[var(--border)]" />
+              <button
+                type="button"
+                onClick={() => {
+                  void api.openFileInOs(contextMenu.record.final_path);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              >
+                <ExternalLink className="h-3.5 w-3.5" /> Open File
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void api.revealInExplorer(contextMenu.record.final_path);
+                  setContextMenu(null);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+              >
+                <FolderOpen className="h-3.5 w-3.5" /> Show in Folder
+              </button>
+            </>
+          )}
+          <div className="my-1 border-t border-[var(--border)]" />
+          <button
+            type="button"
+            onClick={() => {
+              void handleCopyUrl(contextMenu.record.url);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <Copy className="h-3.5 w-3.5" /> Copy URL
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void api
+                .deleteDownload(contextMenu.record.id, false)
+                .then(() => notify("Removed from history (file kept)."));
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Remove (History Only)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDeleteWithFile(true);
+              setDeleteTarget(contextMenu.record);
+              setContextMenu(null);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--danger)] hover:bg-[var(--danger-soft)]"
+          >
+            <Trash2 className="h-3.5 w-3.5" /> Delete With File
+          </button>
+        </div>
       )}
 
       {deleteTarget && (

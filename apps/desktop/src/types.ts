@@ -77,9 +77,11 @@ export interface DownloadProgress {
   downloaded_bytes: number;
   total_size?: number | null;
   speed_bps: number;
+  raw_speed_bps?: number;
   avg_speed_bps?: number;
   peak_speed_bps?: number;
   elapsed_secs?: number;
+  retry_count?: number;
   eta_secs?: number | null;
   active_connections: number;
   segments: Segment[];
@@ -116,11 +118,15 @@ export interface AddDownloadPayload {
 export interface EngineInfo {
   version: string;
   default_download_dir: string;
+  temp_download_dir: string;
   database_path: string;
   log_file_path?: string;
   global_speed_limit_bps?: number | null;
   max_concurrent_downloads: number;
   default_max_connections: number;
+  host_connection_limits: Record<string, number>;
+  prefer_http1_for_segments: boolean;
+  pre_download_on_dialog: boolean;
   min_split_kib: number;
   max_retries_per_segment: number;
   connect_timeout_secs: number;
@@ -137,9 +143,14 @@ export interface EngineInfo {
 }
 
 export interface EngineSettingsPayload {
+  default_download_dir?: string | null;
+  temp_download_dir?: string | null;
   global_speed_limit_bps: number | null;
   max_concurrent_downloads: number;
   default_max_connections: number;
+  host_connection_limits: Record<string, number>;
+  prefer_http1_for_segments: boolean;
+  pre_download_on_dialog: boolean;
   min_split_kib: number;
   max_retries_per_segment: number;
   connect_timeout_secs: number;
@@ -153,6 +164,26 @@ export interface EngineSettingsPayload {
   prevent_sleep: boolean;
   auto_retry_on_reconnect: boolean;
   max_auto_reconnect_cycles: number;
+}
+
+export interface InterceptPayload {
+  intercept_id?: string;
+  url: string;
+  filename?: string | null;
+  referrer_page_url?: string | null;
+  headers?: Record<string, string>;
+}
+
+export interface InterceptItem {
+  interceptId: string;
+  url: string;
+  filename: string;
+  saveDir: string;
+  referrerPageUrl?: string;
+  headers: Record<string, string>;
+  downloadId?: string;
+  prestarting: boolean;
+  error?: string | null;
 }
 
 export interface DiskSpaceInfo {

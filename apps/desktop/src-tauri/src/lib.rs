@@ -70,11 +70,21 @@ const fn default_max_auto_reconnect_cycles() -> u32 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedSettings {
     #[serde(default)]
+    default_download_dir: Option<String>,
+    #[serde(default)]
+    temp_download_dir: Option<String>,
+    #[serde(default)]
     global_speed_limit_bps: Option<u64>,
     #[serde(default = "default_max_concurrent")]
     max_concurrent_downloads: usize,
     #[serde(default = "default_max_conns")]
     default_max_connections: usize,
+    #[serde(default)]
+    host_connection_limits: BTreeMap<String, usize>,
+    #[serde(default = "default_true")]
+    prefer_http1_for_segments: bool,
+    #[serde(default = "default_true")]
+    pre_download_on_dialog: bool,
     #[serde(default = "default_min_split_kib")]
     min_split_kib: u64,
     #[serde(default = "default_max_retries")]
@@ -105,10 +115,16 @@ struct PersistedSettings {
 
 impl Default for PersistedSettings {
     fn default() -> Self {
+        let (def_final, def_temp) = detect_optimal_default_dirs();
         Self {
+            default_download_dir: Some(def_final.to_string_lossy().into_owned()),
+            temp_download_dir: Some(def_temp.to_string_lossy().into_owned()),
             global_speed_limit_bps: None,
             max_concurrent_downloads: default_max_concurrent(),
             default_max_connections: default_max_conns(),
+            host_connection_limits: BTreeMap::new(),
+            prefer_http1_for_segments: true,
+            pre_download_on_dialog: true,
             min_split_kib: default_min_split_kib(),
             max_retries_per_segment: default_max_retries(),
             connect_timeout_secs: default_connect_timeout(),
@@ -124,6 +140,21 @@ impl Default for PersistedSettings {
             max_auto_reconnect_cycles: default_max_auto_reconnect_cycles(),
         }
     }
+}
+
+fn detect_optimal_default_dirs() -> (PathBuf, PathBuf) {
+    #[cfg(target_os = "windows")]
+    {
+        let d_downloads = PathBuf::from(r"D:\Downloads");
+        if d_downloads.is_dir() {
+            return (d_downloads.clone(), d_downloads.join(".vayulyn-temp"));
+        }
+    }
+    let fallback = dirs::download_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Vayulyn");
+    let temp = fallback.join(".vayulyn-temp");
+    (fallback, temp)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -184,11 +215,15 @@ struct AppState {
 struct EngineInfo {
     version: String,
     default_download_dir: String,
+    temp_download_dir: String,
     database_path: String,
     log_file_path: String,
     global_speed_limit_bps: Option<u64>,
     max_concurrent_downloads: usize,
     default_max_connections: usize,
+    host_connection_limits: BTreeMap<String, usize>,
+    prefer_http1_for_segments: bool,
+    pre_download_on_dialog: bool,
     min_split_kib: u64,
     max_retries_per_segment: u32,
     connect_timeout_secs: u64,
@@ -206,9 +241,19 @@ struct EngineInfo {
 
 #[derive(Debug, Deserialize)]
 struct EngineSettingsPayload {
+    #[serde(default)]
+    default_download_dir: Option<String>,
+    #[serde(default)]
+    temp_download_dir: Option<String>,
     global_speed_limit_bps: Option<u64>,
     max_concurrent_downloads: usize,
     default_max_connections: usize,
+    #[serde(default)]
+    host_connection_limits: BTreeMap<String, usize>,
+    #[serde(default = "default_true")]
+    prefer_http1_for_segments: bool,
+    #[serde(default = "default_true")]
+    pre_download_on_dialog: bool,
     min_split_kib: u64,
     max_retries_per_segment: u32,
     connect_timeout_secs: u64,
@@ -252,11 +297,20 @@ fn build_engine_info(state: &AppState) -> EngineInfo {
     EngineInfo {
         version: env!("CARGO_PKG_VERSION").to_string(),
         default_download_dir: cfg.default_download_dir.to_string_lossy().into_owned(),
+        temp_download_dir: cfg
+            .temp_download_dir
+            .as_deref()
+            .unwrap_or(&cfg.default_download_dir)
+            .to_string_lossy()
+            .into_owned(),
         database_path: cfg.database_path.to_string_lossy().into_owned(),
         log_file_path: state.logger.log_file().to_string_lossy().into_owned(),
         global_speed_limit_bps: persisted.global_speed_limit_bps,
         max_concurrent_downloads: persisted.max_concurrent_downloads,
         default_max_connections: persisted.default_max_connections,
+        host_connection_limits: persisted.host_connection_limits,
+        prefer_http1_for_segments: persisted.prefer_http1_for_segments,
+        pre_download_on_dialog: persisted.pre_download_on_dialog,
         min_split_kib: persisted.min_split_kib,
         max_retries_per_segment: persisted.max_retries_per_segment,
         connect_timeout_secs: persisted.connect_timeout_secs,
@@ -472,6 +526,7 @@ async fn add_batch_downloads_pro(
     );
 
     let mut added = Vec::with_capacity(payload.items.len());
+    // Step 1: persist all records sequentially in exact order (`part01, part02, ...`).
     for item in payload.items {
         let req_headers = state.engine.headers_for_url(&item.url, &payload.headers);
         let req = DownloadRequest {
@@ -494,10 +549,15 @@ async fn add_batch_downloads_pro(
             )
             .await
         {
-            if payload.start_immediately && rec.status != DownloadStatus::Completed {
+            added.push(rec);
+        }
+    }
+    // Step 2: synchronously enqueue strict FIFO tickets in exact `0..N` order.
+    if payload.start_immediately {
+        for rec in &added {
+            if rec.status != DownloadStatus::Completed {
                 let _ = state.engine.start_background(&rec.id);
             }
-            added.push(rec);
         }
     }
 
@@ -874,6 +934,197 @@ fn remove_domain_session(state: State<'_, AppState>, host: String) -> Vec<Domain
 }
 
 #[tauri::command]
+async fn browse_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            let init = initial_dir
+                .unwrap_or_default()
+                .replace('\'', "''");
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Vayulyn Download Folder'; $d.ShowNewFolderButton = $true; if ('{init}' -ne '' -and (Test-Path '{init}')) {{ $d.SelectedPath = '{init}' }}; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
+            );
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-Sta", "-NoProfile", "-NonInteractive", "-Command", &script]);
+            hide_console_window(&mut cmd);
+            let out = cmd.output().map_err(|e| e.to_string())?;
+            let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if chosen.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(chosen))
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = initial_dir;
+            Ok(None)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn prestart_intercept_download(
+    state: State<'_, AppState>,
+    payload: AddDownloadPayload,
+) -> Result<DownloadRecord, String> {
+    let fallback_conns = state
+        .settings_lock
+        .lock()
+        .map(|g| g.default_max_connections)
+        .unwrap_or_else(|_| default_max_conns());
+    let req = DownloadRequest {
+        url: payload.url,
+        save_dir: payload.save_dir.map(PathBuf::from),
+        filename: payload.filename,
+        referrer_page_url: payload.referrer_page_url,
+        headers: payload.headers,
+        max_connections: payload.max_connections.or(Some(fallback_conns)),
+        speed_limit_bps: payload.speed_limit_bps,
+        expected_checksum: payload.expected_checksum,
+    };
+    let rec = state
+        .engine
+        .add_download(req)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .engine
+        .start_background(&rec.id)
+        .map_err(|e| e.to_string())?;
+    Ok(rec)
+}
+
+#[tauri::command]
+async fn commit_intercept_download(
+    state: State<'_, AppState>,
+    download_id: String,
+    save_dir: String,
+    filename: String,
+    start_now: bool,
+) -> Result<DownloadRecord, String> {
+    let rec = state
+        .engine
+        .update_destination(&download_id, PathBuf::from(save_dir.trim()), filename)
+        .await
+        .map_err(|e| e.to_string())?;
+    if !start_now && rec.status != DownloadStatus::Completed {
+        let _ = state.engine.pause(&download_id).await;
+    }
+    Ok(rec)
+}
+
+#[tauri::command]
+async fn cancel_intercept_download(
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .delete_download(&download_id, true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_downloads_bulk(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_ids: Vec<String>,
+    delete_files: bool,
+) -> Result<usize, String> {
+    let mut removed = 0usize;
+    for id in download_ids {
+        if let Ok(mut counts) = state.auto_retry_counts.lock() {
+            counts.remove(&id);
+        }
+        if id.starts_with("media-") {
+            if let Ok(mut guard) = state.active_media.lock() {
+                if let Some(job) = guard.remove(&id) {
+                    job.cancel.cancel();
+                }
+            }
+            if let Ok(mut specs) = state.media_specs.lock() {
+                specs.remove(&id);
+            }
+            if delete_files {
+                if let Ok(Some(rec)) = state.engine.get_download(&id) {
+                    let _ = std::fs::remove_file(&rec.final_path);
+                }
+            }
+            let _ = state.engine.delete_record_only(&id);
+            let _ = app.emit("vayulyn://event", DownloadEvent::Removed { download_id: id });
+            removed += 1;
+        } else if state.engine.delete_download(&id, delete_files).await.is_ok() {
+            removed += 1;
+        }
+    }
+    state.logger.info(
+        "engine",
+        format!("Bulk removed {removed} download(s) (delete_files={delete_files})"),
+    );
+    Ok(removed)
+}
+
+#[tauri::command]
+async fn pause_downloads_bulk(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_ids: Vec<String>,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for id in download_ids {
+        if id.starts_with("media-") {
+            if let Ok(mut guard) = state.active_media.lock() {
+                if let Some(job) = guard.remove(&id) {
+                    job.cancel.cancel();
+                    count += 1;
+                }
+            }
+            let _ = app.emit(
+                "vayulyn://event",
+                DownloadEvent::StateChanged {
+                    download_id: id,
+                    status: DownloadStatus::Paused,
+                    error_message: None,
+                },
+            );
+        } else if state.engine.pause(&id).await.is_ok() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn resume_downloads_bulk(
+    state: State<'_, AppState>,
+    download_ids: Vec<String>,
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    for id in download_ids {
+        if !id.starts_with("media-") && state.engine.start_background(&id).is_ok() {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+async fn redownload_item(
+    state: State<'_, AppState>,
+    download_id: String,
+) -> Result<DownloadRecord, String> {
+    state
+        .engine
+        .redownload(&download_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn refresh_download_link(
     state: State<'_, AppState>,
     download_id: String,
@@ -975,10 +1226,31 @@ fn update_engine_settings(
         validate_proxy_url(raw).map_err(|e| e.to_string())?;
     }
 
+    let (def_final, def_temp) = detect_optimal_default_dirs();
+    let final_dir = payload
+        .default_download_dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| def_final.to_string_lossy().into_owned());
+    let temp_dir = payload
+        .temp_download_dir
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| def_temp.to_string_lossy().into_owned());
+    let host_limits: BTreeMap<String, usize> = payload
+        .host_connection_limits
+        .into_iter()
+        .filter(|(k, _)| !k.trim().is_empty())
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clamp(1, 32)))
+        .collect();
+
     let clean = PersistedSettings {
+        default_download_dir: Some(final_dir.clone()),
+        temp_download_dir: Some(temp_dir.clone()),
         global_speed_limit_bps: payload.global_speed_limit_bps.filter(|&v| v > 0),
         max_concurrent_downloads: payload.max_concurrent_downloads.clamp(1, 16),
         default_max_connections: payload.default_max_connections.clamp(1, 32),
+        host_connection_limits: host_limits.clone(),
+        prefer_http1_for_segments: payload.prefer_http1_for_segments,
+        pre_download_on_dialog: payload.pre_download_on_dialog,
         min_split_kib: payload.min_split_kib.clamp(64, 16_384),
         max_retries_per_segment: payload.max_retries_per_segment.clamp(0, 30),
         connect_timeout_secs: payload.connect_timeout_secs.clamp(5, 120),
@@ -997,9 +1269,13 @@ fn update_engine_settings(
     state
         .engine
         .update_runtime_config(|cfg| {
+            cfg.default_download_dir = PathBuf::from(&final_dir);
+            cfg.temp_download_dir = Some(PathBuf::from(&temp_dir));
             cfg.global_speed_limit_bps = clean.global_speed_limit_bps;
             cfg.max_concurrent_downloads = clean.max_concurrent_downloads;
             cfg.default_max_connections = clean.default_max_connections;
+            cfg.host_connection_limits = host_limits;
+            cfg.prefer_http1_for_segments = clean.prefer_http1_for_segments;
             cfg.min_split_bytes = clean.min_split_kib * 1024;
             cfg.max_retries_per_segment = clean.max_retries_per_segment;
             cfg.connect_timeout_secs = clean.connect_timeout_secs;
@@ -1334,9 +1610,11 @@ fn spawn_media_worker(
                         downloaded_bytes: downloaded,
                         total_size: p.total_bytes,
                         speed_bps: p.speed_bps,
+                        raw_speed_bps: p.speed_bps,
                         avg_speed_bps,
                         peak_speed_bps: peak_bps,
                         elapsed_secs: started.elapsed().as_secs(),
+                        retry_count: 0,
                         eta_secs: p.eta_secs,
                         active_connections: 1,
                         segments: Vec::new(),
@@ -1817,9 +2095,7 @@ fn save_persisted_settings(path: &std::path::Path, settings: &PersistedSettings)
 }
 
 fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PathBuf, PersistedSettings) {
-    let download_dir = dirs::download_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Vayulyn");
+    let (opt_final, opt_temp) = detect_optimal_default_dirs();
     let data_dir = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("Vayulyn");
@@ -1829,11 +2105,27 @@ fn default_paths() -> (EngineConfig, PathBuf, PathBuf, PathBuf, PersistedSetting
     // Safety guard: never carry over armed "Auto-Shutdown PC" across restarts.
     persisted.shutdown_on_complete = false;
 
+    let download_dir = persisted
+        .default_download_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map_or(opt_final, PathBuf::from);
+    let temp_dir = persisted
+        .temp_download_dir
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map_or(opt_temp, PathBuf::from);
+    let _ = std::fs::create_dir_all(&download_dir);
+    let _ = std::fs::create_dir_all(&temp_dir);
+
     let cfg = EngineConfig {
         default_download_dir: download_dir,
+        temp_download_dir: Some(temp_dir),
         database_path: data_dir.join("vayulyn.db"),
         max_concurrent_downloads: persisted.max_concurrent_downloads.clamp(1, 16),
         default_max_connections: persisted.default_max_connections.clamp(1, 32),
+        host_connection_limits: persisted.host_connection_limits.clone(),
+        prefer_http1_for_segments: persisted.prefer_http1_for_segments,
         min_split_bytes: persisted.min_split_kib.clamp(64, 16_384) * 1024,
         max_retries_per_segment: persisted.max_retries_per_segment.clamp(0, 30),
         connect_timeout_secs: persisted.connect_timeout_secs.clamp(5, 120),
@@ -2248,6 +2540,14 @@ pub fn run() {
             list_domain_sessions,
             save_domain_session,
             remove_domain_session,
+            browse_folder,
+            prestart_intercept_download,
+            commit_intercept_download,
+            cancel_intercept_download,
+            delete_downloads_bulk,
+            pause_downloads_bulk,
+            resume_downloads_bulk,
+            redownload_item,
             refresh_download_link,
             delete_download,
             set_global_speed_limit,

@@ -1,9 +1,9 @@
 //! Production async download engine with Dynamic Bisection, Zero-Assembly I/O,
 //! SQLite WAL crash-safe checkpoints, Adaptive AIMD concurrency, and auto-retry.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderValue, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch, Mutex, Notify};
+use tokio::sync::{broadcast, oneshot, watch, Mutex};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -40,11 +40,15 @@ pub struct DownloadProgress {
     pub total_size: Option<u64>,
     pub speed_bps: u64,
     #[serde(default)]
+    pub raw_speed_bps: u64,
+    #[serde(default)]
     pub avg_speed_bps: u64,
     #[serde(default)]
     pub peak_speed_bps: u64,
     #[serde(default)]
     pub elapsed_secs: u64,
+    #[serde(default)]
+    pub retry_count: u32,
     pub eta_secs: Option<u64>,
     pub active_connections: usize,
     pub segments: Vec<Segment>,
@@ -80,12 +84,53 @@ enum ControlSignal {
     Cancel,
 }
 
-/// Live-adjustable async concurrency limiter supporting instant runtime resizing
+/// Strict FIFO async concurrency limiter supporting instant runtime resizing
 /// and cooperative cancellation while waiting in the queue.
+///
+/// Callers receive a synchronous [`GateTicket`] *before* `tokio::spawn`, guaranteeing
+/// exact FIFO execution order (`part01 -> part02 -> part03 -> part04 -> ...`).
+struct GateState {
+    active: usize,
+    next_seq: u64,
+    waiters: VecDeque<(u64, oneshot::Sender<()>)>,
+}
+
 struct ConcurrencyGate {
     max_limit: AtomicUsize,
-    active: std::sync::Mutex<usize>,
-    notify: Notify,
+    state: std::sync::Mutex<GateState>,
+}
+
+struct GateTicket {
+    gate: Arc<ConcurrencyGate>,
+    seq: u64,
+    rx: Option<oneshot::Receiver<()>>,
+    granted: bool,
+    consumed: bool,
+}
+
+impl Drop for GateTicket {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        if self.granted {
+            self.gate.release_one();
+            return;
+        }
+        let mut needs_dispatch = false;
+        if let Ok(mut st) = self.gate.state.lock() {
+            if let Some(pos) = st.waiters.iter().position(|(s, _)| *s == self.seq) {
+                st.waiters.remove(pos);
+            } else if let Some(rx) = self.rx.take() {
+                drop(rx);
+                // Slot might already have been granted to us right before Drop.
+                needs_dispatch = true;
+            }
+        }
+        if needs_dispatch {
+            self.gate.dispatch_fifo();
+        }
+    }
 }
 
 struct ConcurrencyPermit {
@@ -94,10 +139,7 @@ struct ConcurrencyPermit {
 
 impl Drop for ConcurrencyPermit {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.gate.active.lock() {
-            *active = active.saturating_sub(1);
-        }
-        self.gate.notify.notify_waiters();
+        self.gate.release_one();
     }
 }
 
@@ -105,53 +147,164 @@ impl ConcurrencyGate {
     fn new(limit: usize) -> Self {
         Self {
             max_limit: AtomicUsize::new(limit.clamp(1, 16)),
-            active: std::sync::Mutex::new(0),
-            notify: Notify::new(),
+            state: std::sync::Mutex::new(GateState {
+                active: 0,
+                next_seq: 1,
+                waiters: VecDeque::new(),
+            }),
         }
     }
 
     fn set_limit(&self, limit: usize) {
         self.max_limit.store(limit.clamp(1, 16), Ordering::SeqCst);
-        self.notify.notify_waiters();
+        self.dispatch_fifo();
     }
 
     fn limit(&self) -> usize {
         self.max_limit.load(Ordering::SeqCst)
     }
 
-    async fn acquire(
-        self: &Arc<Self>,
+    fn release_one(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.active = st.active.saturating_sub(1);
+        }
+        self.dispatch_fifo();
+    }
+
+    fn dispatch_fifo(&self) {
+        let limit = self.max_limit.load(Ordering::SeqCst);
+        if let Ok(mut st) = self.state.lock() {
+            while st.active < limit {
+                let Some((_seq, tx)) = st.waiters.pop_front() else {
+                    break;
+                };
+                st.active += 1;
+                if tx.send(()).is_err() {
+                    // Waiter was already cancelled/dropped; reclaim slot immediately for next FIFO item.
+                    st.active = st.active.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>) -> GateTicket {
+        let limit = self.max_limit.load(Ordering::SeqCst);
+        if let Ok(mut st) = self.state.lock() {
+            let seq = st.next_seq;
+            st.next_seq = st.next_seq.wrapping_add(1);
+            if st.active < limit && st.waiters.is_empty() {
+                st.active += 1;
+                return GateTicket {
+                    gate: Arc::clone(self),
+                    seq,
+                    rx: None,
+                    granted: true,
+                    consumed: false,
+                };
+            }
+            let (tx, rx) = oneshot::channel();
+            st.waiters.push_back((seq, tx));
+            return GateTicket {
+                gate: Arc::clone(self),
+                seq,
+                rx: Some(rx),
+                granted: false,
+                consumed: false,
+            };
+        }
+        GateTicket {
+            gate: Arc::clone(self),
+            seq: 0,
+            rx: None,
+            granted: true,
+            consumed: false,
+        }
+    }
+}
+
+impl GateTicket {
+    async fn wait(
+        mut self,
         ctrl_rx: &mut watch::Receiver<ControlSignal>,
     ) -> Result<ConcurrencyPermit> {
+        if self.granted {
+            self.consumed = true;
+            match *ctrl_rx.borrow() {
+                ControlSignal::Pause => {
+                    self.gate.release_one();
+                    return Err(VayulynError::Paused);
+                }
+                ControlSignal::Cancel => {
+                    self.gate.release_one();
+                    return Err(VayulynError::Cancelled);
+                }
+                ControlSignal::Run => {
+                    return Ok(ConcurrencyPermit {
+                        gate: Arc::clone(&self.gate),
+                    });
+                }
+            }
+        }
+
+        let Some(mut rx) = self.rx.take() else {
+            self.consumed = true;
+            return Ok(ConcurrencyPermit {
+                gate: Arc::clone(&self.gate),
+            });
+        };
+
         loop {
             match *ctrl_rx.borrow() {
-                ControlSignal::Pause => return Err(VayulynError::Paused),
-                ControlSignal::Cancel => return Err(VayulynError::Cancelled),
+                ControlSignal::Pause => {
+                    self.remove_from_waiters();
+                    self.consumed = true;
+                    return Err(VayulynError::Paused);
+                }
+                ControlSignal::Cancel => {
+                    self.remove_from_waiters();
+                    self.consumed = true;
+                    return Err(VayulynError::Cancelled);
+                }
                 ControlSignal::Run => {}
             }
 
-            let acquired = self.active.lock().is_ok_and(|mut active| {
-                if *active < self.max_limit.load(Ordering::SeqCst) {
-                    *active += 1;
-                    true
-                } else {
-                    false
-                }
-            });
-            if acquired {
-                return Ok(ConcurrencyPermit {
-                    gate: Arc::clone(self),
-                });
-            }
-
-            let notified = self.notify.notified();
             tokio::select! {
-                () = notified => {}
+                res = &mut rx => {
+                    self.consumed = true;
+                    if res.is_ok() {
+                        match *ctrl_rx.borrow() {
+                            ControlSignal::Pause => {
+                                self.gate.release_one();
+                                return Err(VayulynError::Paused);
+                            }
+                            ControlSignal::Cancel => {
+                                self.gate.release_one();
+                                return Err(VayulynError::Cancelled);
+                            }
+                            ControlSignal::Run => {
+                                return Ok(ConcurrencyPermit {
+                                    gate: Arc::clone(&self.gate),
+                                });
+                            }
+                        }
+                    }
+                    return Err(VayulynError::Cancelled);
+                }
                 changed = ctrl_rx.changed() => {
                     if changed.is_err() {
+                        self.remove_from_waiters();
+                        self.consumed = true;
                         return Err(VayulynError::Cancelled);
                     }
                 }
+            }
+        }
+    }
+
+    fn remove_from_waiters(&self) {
+        if let Ok(mut st) = self.gate.state.lock() {
+            if let Some(pos) = st.waiters.iter().position(|(s, _)| *s == self.seq) {
+                st.waiters.remove(pos);
             }
         }
     }
@@ -159,6 +312,16 @@ impl ConcurrencyGate {
 
 /// Builds a configured `reqwest::Client` after validating any explicit proxy URL.
 fn build_http_client(config: &EngineConfig) -> Result<Client> {
+    build_http_client_inner(config, false)
+}
+
+/// Builds the dedicated segmented transfer client (defaults to independent HTTP/1.1 TCP
+/// sockets so a single slow segment never Head-of-Line blocks sibling workers/files).
+fn build_data_http_client(config: &EngineConfig) -> Result<Client> {
+    build_http_client_inner(config, config.prefer_http1_for_segments)
+}
+
+fn build_http_client_inner(config: &EngineConfig, http1_only: bool) -> Result<Client> {
     if let Some(ref proxy_raw) = config.proxy_url {
         validate_proxy_url(proxy_raw)?;
     }
@@ -168,6 +331,9 @@ fn build_http_client(config: &EngineConfig) -> Result<Client> {
         .read_timeout(Duration::from_secs(config.read_timeout_secs))
         .pool_max_idle_per_host(32)
         .redirect(reqwest::redirect::Policy::limited(10));
+    if http1_only {
+        builder = builder.http1_only();
+    }
     if let Some(ref proxy_raw) = config.proxy_url {
         if !proxy_raw.trim().is_empty() {
             let proxy = reqwest::Proxy::all(proxy_raw.trim())?;
@@ -241,6 +407,7 @@ fn parse_content_range_start(value: &str) -> Option<u64> {
 pub struct DownloadEngine {
     config: Arc<std::sync::RwLock<EngineConfig>>,
     client: Arc<std::sync::RwLock<Client>>,
+    data_client: Arc<std::sync::RwLock<Client>>,
     store: StateStore,
     global_limiter: Arc<SpeedLimiter>,
     concurrency_gate: Arc<ConcurrencyGate>,
@@ -255,6 +422,7 @@ impl DownloadEngine {
     /// downloads interrupted by a previous crash.
     pub fn new(config: EngineConfig) -> Result<Self> {
         let client = build_http_client(&config)?;
+        let data_client = build_data_http_client(&config)?;
 
         let store = StateStore::open(&config.database_path)?;
         let _ = store.recover_interrupted()?;
@@ -266,6 +434,7 @@ impl DownloadEngine {
         Ok(Self {
             config: Arc::new(std::sync::RwLock::new(config)),
             client: Arc::new(std::sync::RwLock::new(client)),
+            data_client: Arc::new(std::sync::RwLock::new(data_client)),
             store,
             global_limiter,
             concurrency_gate,
@@ -276,7 +445,7 @@ impl DownloadEngine {
         })
     }
 
-    /// Rebuilds the shared HTTP client cleanly, dropping any stale pooled HTTP/2 sockets
+    /// Rebuilds the shared HTTP clients cleanly, dropping any stale pooled sockets
     /// left behind after a Wi-Fi/VPN reconnect or network switch.
     pub fn reset_connection_pool(&self) {
         let cfg = self.config();
@@ -285,6 +454,19 @@ impl DownloadEngine {
                 *guard = fresh;
             }
         }
+        if let Ok(fresh_data) = build_data_http_client(&cfg) {
+            if let Ok(mut guard) = self.data_client.write() {
+                *guard = fresh_data;
+            }
+        }
+    }
+
+    /// Returns a cloned handle to the segmented transfer HTTP client.
+    #[must_use]
+    pub fn data_http_client(&self) -> Client {
+        self.data_client
+            .read()
+            .map_or_else(|_| self.http_client(), |g| g.clone())
     }
 
     /// Stores or updates browser session headers for a domain (e.g. synced from the Vayulyn Extension).
@@ -412,6 +594,7 @@ impl DownloadEngine {
         let old_connect = next.connect_timeout_secs;
         let old_read = next.read_timeout_secs;
         let old_ua = next.user_agent.clone();
+        let old_h1 = next.prefer_http1_for_segments;
 
         updater(&mut next);
 
@@ -424,9 +607,15 @@ impl DownloadEngine {
             || old_connect != next.connect_timeout_secs
             || old_read != next.read_timeout_secs
             || old_ua != next.user_agent;
+        let needs_data_rebuild = needs_client_rebuild || old_h1 != next.prefer_http1_for_segments;
 
         let new_client = if needs_client_rebuild {
             Some(build_http_client(&next)?)
+        } else {
+            None
+        };
+        let new_data_client = if needs_data_rebuild {
+            Some(build_data_http_client(&next)?)
         } else {
             None
         };
@@ -438,6 +627,11 @@ impl DownloadEngine {
         if let Some(client) = new_client {
             if let Ok(mut guard) = self.client.write() {
                 *guard = client;
+            }
+        }
+        if let Some(dc) = new_data_client {
+            if let Ok(mut guard) = self.data_client.write() {
+                *guard = dc;
             }
         }
         if let Ok(mut guard) = self.config.write() {
@@ -563,7 +757,8 @@ impl DownloadEngine {
             .filter(|s| !s.trim().is_empty())
             .map(sanitize_filename)
             .unwrap_or(meta.filename);
-        let part_path = part_file_path(&save_dir, &filename, &id);
+        let part_dir = cfg.temp_download_dir.as_deref().unwrap_or(&save_dir);
+        let part_path = part_file_path(part_dir, &filename, &id);
         let final_path = save_dir.join(&filename);
         let now = Utc::now();
 
@@ -575,6 +770,7 @@ impl DownloadEngine {
             .referrer_page_url
             .or_else(|| resolved.was_resolved.then(|| req.url.clone()));
 
+        let effective_conns = cfg.resolve_connections_for_url(&req.url, req.max_connections);
         let rec = DownloadRecord {
             id: id.clone(),
             url: req.url,
@@ -593,10 +789,7 @@ impl DownloadEngine {
             status: DownloadStatus::Queued,
             error_message: None,
             headers: merged_headers,
-            max_connections: req
-                .max_connections
-                .unwrap_or(cfg.default_max_connections)
-                .max(1),
+            max_connections: effective_conns,
             speed_limit_bps: req.speed_limit_bps,
             expected_checksum: req.expected_checksum,
             verified_checksum: None,
@@ -635,7 +828,8 @@ impl DownloadEngine {
             .map(sanitize_filename)
             .or_else(|| extract_fragment_filename(&req.url))
             .unwrap_or_else(|| ProbeMetadata::filename_from_url(&req.url));
-        let part_path = part_file_path(&save_dir, &filename, &id);
+        let part_dir = cfg.temp_download_dir.as_deref().unwrap_or(&save_dir);
+        let part_path = part_file_path(part_dir, &filename, &id);
         let final_path = save_dir.join(&filename);
         let now = Utc::now();
 
@@ -651,6 +845,7 @@ impl DownloadEngine {
             (DownloadStatus::Queued, 0, known_size)
         };
 
+        let effective_conns = cfg.resolve_connections_for_url(&req.url, req.max_connections);
         let rec = DownloadRecord {
             id: id.clone(),
             url: req.url,
@@ -669,10 +864,7 @@ impl DownloadEngine {
             status,
             error_message: None,
             headers: req.headers,
-            max_connections: req
-                .max_connections
-                .unwrap_or(cfg.default_max_connections)
-                .max(1),
+            max_connections: effective_conns,
             speed_limit_bps: req.speed_limit_bps,
             expected_checksum: req.expected_checksum,
             verified_checksum: None,
@@ -697,21 +889,88 @@ impl DownloadEngine {
         self.start_and_wait(&rec.id).await
     }
 
-    /// Starts or resumes a download asynchronously in the background (non-blocking).
+    /// Updates target destination folder & filename for an existing download
+    /// (supports live pre-download dialog commits; moves completed file atomically if already finished).
+    pub async fn update_destination(
+        &self,
+        download_id: &str,
+        new_save_dir: PathBuf,
+        new_filename: String,
+    ) -> Result<DownloadRecord> {
+        let mut rec = self
+            .store
+            .get_download(download_id)?
+            .ok_or_else(|| VayulynError::NotFound(download_id.to_string()))?;
+
+        let clean_name = sanitize_filename(&new_filename);
+        let old_final = rec.final_path.clone();
+        let new_final = new_save_dir.join(&clean_name);
+        rec.save_dir = new_save_dir;
+        rec.filename = clean_name;
+        rec.final_path.clone_from(&new_final);
+        rec.updated_at = Utc::now();
+
+        if rec.status == DownloadStatus::Completed && old_final != new_final && old_final.exists() {
+            let moved = finalize_part_file(old_final, new_final).await?;
+            rec.final_path = moved;
+        }
+
+        self.store.upsert_download(&rec)?;
+        let _ = self.events_tx.send(DownloadEvent::Added {
+            record: Box::new(rec.clone()),
+        });
+        Ok(rec)
+    }
+
+    /// Resets a download record and restarts it from byte 0 (IDM-style Redownload).
+    pub async fn redownload(&self, download_id: &str) -> Result<DownloadRecord> {
+        self.cancel(download_id).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let mut rec = self
+            .store
+            .get_download(download_id)?
+            .ok_or_else(|| VayulynError::NotFound(download_id.to_string()))?;
+
+        let _ = std::fs::remove_file(&rec.part_path);
+        let _ = self.store.save_segments(download_id, &[], 0);
+        rec.downloaded_bytes = 0;
+        rec.status = DownloadStatus::Queued;
+        rec.error_message = None;
+        rec.verified_checksum = None;
+        rec.updated_at = Utc::now();
+        self.store.upsert_download(&rec)?;
+        self.emit_state(&rec);
+        self.start_background(download_id)?;
+        Ok(rec)
+    }
+
+    /// Starts or resumes a download asynchronously in strict FIFO order (non-blocking).
     pub fn start_background(&self, download_id: &str) -> Result<()> {
         if self.store.get_download(download_id)?.is_none() {
             return Err(VayulynError::NotFound(download_id.to_string()));
         }
+        // Synchronously claim a strict FIFO ticket BEFORE spawning so `part01..part09`
+        // ALWAYS execute in exact insertion order (`01,02,03 -> 04 -> 05 -> 06`).
+        let ticket = self.concurrency_gate.enqueue();
         let engine = self.clone();
         let id = download_id.to_string();
         tokio::spawn(async move {
-            let _ = engine.start_and_wait(&id).await;
+            let _ = engine.start_and_wait_with_ticket(&id, ticket).await;
         });
         Ok(())
     }
 
     /// Starts or resumes a download and awaits its terminal outcome (`Completed`, `Paused`, or error).
     pub async fn start_and_wait(&self, download_id: &str) -> Result<DownloadRecord> {
+        let ticket = self.concurrency_gate.enqueue();
+        self.start_and_wait_with_ticket(download_id, ticket).await
+    }
+
+    async fn start_and_wait_with_ticket(
+        &self,
+        download_id: &str,
+        ticket: GateTicket,
+    ) -> Result<DownloadRecord> {
         let mut rec = self
             .store
             .get_download(download_id)?
@@ -730,7 +989,7 @@ impl DownloadEngine {
             map.insert(download_id.to_string(), ctrl_tx);
         }
 
-        let permit_res = self.concurrency_gate.acquire(&mut ctrl_rx).await;
+        let permit_res = ticket.wait(&mut ctrl_rx).await;
         let _permit = match permit_res {
             Ok(p) => p,
             Err(err) => {
@@ -1070,6 +1329,14 @@ impl DownloadEngine {
             rec.verified_checksum = Some(verified);
         }
 
+        // Re-read latest save_dir / filename / final_path from SQLite in case the user edited
+        // them inside the Multi-Popup Intercept Dialog while pre-downloading!
+        if let Ok(Some(latest)) = self.store.get_download(&rec.id) {
+            rec.save_dir = latest.save_dir;
+            rec.filename = latest.filename;
+            rec.final_path = latest.final_path;
+        }
+
         if dup_policy == DuplicatePolicy::Overwrite && rec.final_path.exists() {
             let _ = std::fs::remove_file(&rec.final_path);
         }
@@ -1101,9 +1368,15 @@ impl DownloadEngine {
         cfg: &EngineConfig,
         is_low_speed_throttled: bool,
     ) -> Result<()> {
-        let client = self.http_client();
+        let client = self.data_http_client();
         let preallocate = !rec.part_path.exists();
-        let writer = PartFileWriter::open(&rec.part_path, Some(total_size), preallocate)?;
+        let part_path_open = rec.part_path.clone();
+        // Run large NTFS pre-allocation on the blocking pool so async workers never stall.
+        let writer = tokio::task::spawn_blocking(move || {
+            PartFileWriter::open(&part_path_open, Some(total_size), preallocate)
+        })
+        .await
+        .map_err(|e| VayulynError::Io(std::io::Error::other(e)))??;
 
         let planner = if !saved_segments.is_empty() && !preallocate {
             SegmentPlanner::from_saved(total_size, cfg.min_split_bytes, saved_segments)
@@ -1118,6 +1391,7 @@ impl DownloadEngine {
         // halves concurrency immediately on HTTP 429/503 backpressure.
         let aimd = Arc::new(AimdController::new(max_conns, max_conns));
         let bytes_since_tick = Arc::new(AtomicU64::new(0));
+        let retry_counter = Arc::new(AtomicU32::new(0));
         let base_headers = Arc::new(build_header_map(
             &self.headers_for_url(&rec.url, &rec.headers),
         ));
@@ -1130,6 +1404,7 @@ impl DownloadEngine {
         let mut peak_speed_bps = 0u64;
         let mut last_tick = Instant::now();
         let mut last_checkpoint = Instant::now();
+        let mut speed_window: VecDeque<(Instant, u64)> = VecDeque::with_capacity(16);
         let mut fatal_error: Option<VayulynError> = None;
 
         loop {
@@ -1185,6 +1460,7 @@ impl DownloadEngine {
                     per_dl_limiter: Arc::clone(&per_dl_limiter),
                     aimd: Arc::clone(&aimd),
                     bytes_counter: Arc::clone(&bytes_since_tick),
+                    retry_counter: Arc::clone(&retry_counter),
                     ctrl_rx: ctrl_rx.clone(),
                     max_retries: cfg.max_retries_per_segment,
                     read_timeout_secs: cfg.read_timeout_secs.max(1),
@@ -1254,13 +1530,32 @@ impl DownloadEngine {
                 () = tokio::time::sleep(Duration::from_millis(200)) => {}
             }
 
-            // Emit live progress & periodic SQLite WAL checkpoints.
+            // Emit live smoothed progress & periodic SQLite WAL checkpoints.
             if last_tick.elapsed() >= Duration::from_millis(250) {
+                let now = Instant::now();
                 let elapsed_ms = last_tick.elapsed().as_millis().max(1);
                 let delta_bytes = bytes_since_tick.swap(0, Ordering::Relaxed);
                 #[allow(clippy::cast_possible_truncation)]
-                let speed_bps = ((u128::from(delta_bytes) * 1000) / elapsed_ms) as u64;
-                last_tick = Instant::now();
+                let raw_speed_bps = ((u128::from(delta_bytes) * 1000) / elapsed_ms) as u64;
+                last_tick = now;
+
+                // Rolling 1.5s window eliminates fake 0 B/s spikes between disk flushes.
+                speed_window.push_back((now, delta_bytes));
+                while let Some((ts, _)) = speed_window.front() {
+                    if now.duration_since(*ts) > Duration::from_millis(1500)
+                        && speed_window.len() > 2
+                    {
+                        speed_window.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let win_bytes: u64 = speed_window.iter().map(|(_, b)| *b).sum();
+                let win_span_ms = speed_window.front().map_or(elapsed_ms, |(ts, _)| {
+                    now.duration_since(*ts).as_millis().max(250)
+                });
+                #[allow(clippy::cast_possible_truncation)]
+                let speed_bps = ((u128::from(win_bytes) * 1000) / win_span_ms) as u64;
 
                 let (downloaded, segments_snapshot, active_conns) = {
                     let guard = planner.lock().await;
@@ -1278,6 +1573,7 @@ impl DownloadEngine {
                 let avg_speed_bps = session_bytes
                     .checked_div(elapsed_secs.max(1))
                     .unwrap_or(speed_bps);
+                let retries_now = retry_counter.load(Ordering::Relaxed);
 
                 let _ = self
                     .events_tx
@@ -1286,15 +1582,17 @@ impl DownloadEngine {
                         downloaded_bytes: downloaded,
                         total_size: Some(total_size),
                         speed_bps,
+                        raw_speed_bps,
                         avg_speed_bps,
                         peak_speed_bps,
                         elapsed_secs,
+                        retry_count: retries_now,
                         eta_secs,
                         active_connections: active_conns,
                         segments: segments_snapshot.clone(),
                     }));
 
-                if last_checkpoint.elapsed() >= Duration::from_secs(1) {
+                if last_checkpoint.elapsed() >= Duration::from_secs(2) {
                     let store_bg = self.store.clone();
                     let id_bg = rec.id.clone();
                     let segs_bg = segments_snapshot;
@@ -1476,9 +1774,11 @@ impl DownloadEngine {
                             downloaded_bytes: offset,
                             total_size: rec.total_size,
                             speed_bps,
+                            raw_speed_bps: speed_bps,
                             avg_speed_bps,
                             peak_speed_bps,
                             elapsed_secs,
+                            retry_count: attempt,
                             eta_secs: rec
                                 .total_size
                                 .and_then(|t| t.saturating_sub(offset).checked_div(speed_bps)),
@@ -1532,6 +1832,7 @@ struct SegmentWorkerCtx {
     per_dl_limiter: Arc<SpeedLimiter>,
     aimd: Arc<AimdController>,
     bytes_counter: Arc<AtomicU64>,
+    retry_counter: Arc<AtomicU32>,
     ctrl_rx: watch::Receiver<ControlSignal>,
     max_retries: u32,
     read_timeout_secs: u64,
@@ -1539,8 +1840,10 @@ struct SegmentWorkerCtx {
     expects_html: bool,
 }
 
-/// 256 KiB per-worker write-coalescing buffer drastically cuts OS write syscalls & threadpool hops.
-const WRITE_COALESCE_BYTES: usize = 256 * 1024;
+/// 128 KiB coalescing buffer (flushed at least every 500ms) keeps progress smooth
+/// while still drastically reducing OS write syscalls.
+const WRITE_COALESCE_BYTES: usize = 128 * 1024;
+const MAX_COALESCE_AGE: Duration = Duration::from_millis(500);
 
 #[allow(clippy::too_many_lines)]
 async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()> {
@@ -1672,6 +1975,7 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
         let trickle_window = Duration::from_secs(ctx.read_timeout_secs.max(10));
         let mut stall_window_start = Instant::now();
         let mut stall_window_bytes = 0u64;
+        let mut last_flush = Instant::now();
 
         loop {
             if *ctx.ctrl_rx.borrow() != ControlSignal::Run {
@@ -1712,8 +2016,12 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
 
             ctx.global_limiter.acquire(chunk.len()).await;
             ctx.per_dl_limiter.acquire(chunk.len()).await;
+            let chunk_len_u64 = chunk.len() as u64;
+            // Meter bytes right on network arrival so speed graphs stay silky-smooth.
+            ctx.bytes_counter
+                .fetch_add(chunk_len_u64, Ordering::Relaxed);
             write_buf.extend_from_slice(&chunk);
-            stall_window_bytes += chunk.len() as u64;
+            stall_window_bytes += chunk_len_u64;
 
             if !ctx.is_low_speed_throttled && stall_window_start.elapsed() >= trickle_window {
                 let secs = stall_window_start.elapsed().as_secs().max(1);
@@ -1727,8 +2035,10 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
                 stall_window_bytes = 0;
             }
 
-            // Check if buffer reached 256 KiB threshold or covers remaining segment bytes.
-            let should_flush = if write_buf.len() >= WRITE_COALESCE_BYTES {
+            // Flush when buffer hits 128 KiB, age exceeds 500ms, or remainder of segment fits.
+            let should_flush = if write_buf.len() >= WRITE_COALESCE_BYTES
+                || last_flush.elapsed() >= MAX_COALESCE_AGE
+            {
                 true
             } else {
                 let guard = ctx.planner.lock().await;
@@ -1739,6 +2049,7 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
 
             if should_flush {
                 let completed = flush_coalesced_buffer(&ctx, segment_id, &mut write_buf).await?;
+                last_flush = Instant::now();
                 attempt = 0;
                 if completed {
                     return Ok(());
@@ -1765,6 +2076,7 @@ async fn run_segment_worker(ctx: SegmentWorkerCtx, segment_id: u32) -> Result<()
         }
 
         attempt += 1;
+        ctx.retry_counter.fetch_add(1, Ordering::Relaxed);
         if attempt > ctx.max_retries {
             return Err(VayulynError::RetriesExhausted {
                 attempts: attempt,
@@ -1811,7 +2123,6 @@ async fn flush_coalesced_buffer(
         Ok(()) => {
             let mut guard = ctx.planner.lock().await;
             guard.commit_write(segment_id, take_u64);
-            ctx.bytes_counter.fetch_add(take_u64, Ordering::Relaxed);
             Ok(guard
                 .get(segment_id)
                 .is_none_or(|s| s.remaining_bytes() == 0))

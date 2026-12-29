@@ -1439,3 +1439,390 @@ async fn e2e_batch_verify_captcha_circuit_breaker_short_circuits_same_host() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_fifo_queue_never_skips_parts_under_concurrency() {
+    let payload = deterministic_payload(64 * 1024);
+    let total = payload.len();
+    let started_order = Arc::new(Mutex::new(Vec::<String>::new()));
+    let order_srv = Arc::clone(&started_order);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            let order_srv = Arc::clone(&order_srv);
+            tokio::spawn(async move {
+                let Some((method, path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                {
+                    let mut list = order_srv.lock().expect("order lock");
+                    if !list.contains(&path) {
+                        list.push(path.clone());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                if let Some((start, end)) = parse_range_header(&headers, total) {
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let (dir, mut cfg) = temp_workspace("fifo_order");
+    cfg.max_concurrent_downloads = 1;
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+
+    let mut ids = Vec::new();
+    for i in 1..=6 {
+        let url = format!("http://{addr}/part{i:02}.rar");
+        let mut req = DownloadRequest::new(url);
+        req.max_connections = Some(1);
+        let rec = engine
+            .queue_download_lazy(
+                req,
+                Some(total as u64),
+                true,
+                vayulyn_core::DuplicatePolicy::Rename,
+            )
+            .await
+            .expect("queue lazy");
+        ids.push(rec.id);
+    }
+
+    for id in &ids {
+        engine.start_background(id).expect("start fifo");
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if engine.active_count().await == 0 {
+            let list = engine.list_downloads().expect("list");
+            if list.iter().all(|r| r.status == DownloadStatus::Completed) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "FIFO test timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let actual = started_order.lock().expect("order").clone();
+    let expected: Vec<String> = (1..=6).map(|i| format!("/part{i:02}.rar")).collect();
+    assert_eq!(actual, expected, "FIFO queue must NEVER skip parts!");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_separate_temp_dir_stages_part_and_finalizes_to_target_dir() {
+    let payload = deterministic_payload(96 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/dual_dir.bin");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, _path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                if let Some((start, end)) = parse_range_header(&headers, total) {
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let (dir, mut cfg) = temp_workspace("dual_dir");
+    let temp_dir = dir.join("staging-temp");
+    let final_dir = dir.join("final-output");
+    cfg.temp_download_dir = Some(temp_dir.clone());
+    cfg.default_download_dir = final_dir.clone();
+
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let rec = engine
+        .add_download(DownloadRequest::new(&url))
+        .await
+        .expect("add");
+    assert!(
+        rec.part_path.starts_with(&temp_dir),
+        "expected part file in temp_dir ({:?}), got {:?}",
+        temp_dir,
+        rec.part_path
+    );
+    assert!(rec.final_path.starts_with(&final_dir));
+
+    let done = engine.start_and_wait(&rec.id).await.expect("complete");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert!(!done.part_path.exists());
+    assert!(done.final_path.starts_with(&final_dir));
+    assert_eq!(
+        compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+            .await
+            .expect("sha"),
+        expected_sha
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_pre_download_update_destination_preserves_bytes_and_moves_cleanly() {
+    let payload = deterministic_payload(96 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/predl.bin");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, _path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                if let Some((start, end)) = parse_range_header(&headers, total) {
+                    let slice = &data[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    let _ = socket.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("predl_move");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let done = engine
+        .download_now(DownloadRequest::new(&url))
+        .await
+        .expect("pre-download finished");
+
+    let new_dir = dir.join("custom-folder");
+    let moved = engine
+        .update_destination(&done.id, new_dir.clone(), "renamed_ok.bin".to_string())
+        .await
+        .expect("move completed pre-download");
+    assert_eq!(moved.final_path, new_dir.join("renamed_ok.bin"));
+    assert!(moved.final_path.exists());
+    assert_eq!(
+        compute_file_checksum(&moved.final_path, ChecksumAlgorithm::Sha256)
+            .await
+            .expect("sha"),
+        expected_sha
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_http1_segmented_smooth_speed_reporting_has_no_false_zero_drops() {
+    let payload = deterministic_payload(512 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/smooth.bin");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, _path, headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    return;
+                }
+                let (start, end) = parse_range_header(&headers, total).unwrap_or((0, total - 1));
+                let slice = &data[start..=end];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                for chunk in slice.chunks(32 * 1024) {
+                    if socket.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                }
+            });
+        }
+    });
+
+    let (dir, mut cfg) = temp_workspace("smooth_speed");
+    cfg.prefer_http1_for_segments = true;
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let mut rx = engine.subscribe();
+
+    let mut req = DownloadRequest::new(&url);
+    req.max_connections = Some(4);
+    let rec = engine.add_download(req).await.expect("add");
+    let handle = tokio::spawn({
+        let eng = engine.clone();
+        let id = rec.id.clone();
+        async move { eng.start_and_wait(&id).await }
+    });
+
+    let mut speed_samples = Vec::new();
+    while !handle.is_finished() {
+        if let Ok(Ok(vayulyn_core::DownloadEvent::Progress(p))) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            speed_samples.push(p.speed_bps);
+        }
+    }
+
+    let done = handle.await.expect("join").expect("complete");
+    assert_eq!(done.status, DownloadStatus::Completed);
+    assert!(!speed_samples.is_empty(), "must emit live progress samples");
+    assert!(
+        speed_samples.iter().all(|&s| s > 0),
+        "rolling speed smoother must avoid false 0 B/s drops during active transfer: {speed_samples:?}"
+    );
+    assert_eq!(
+        compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+            .await
+            .expect("sha"),
+        expected_sha
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_redownload_resets_and_recompletes_cleanly() {
+    let payload = deterministic_payload(64 * 1024);
+    let expected_sha = sha256_bytes_hex(&payload);
+    let total = payload.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let url = format!("http://{addr}/redl.bin");
+
+    tokio::spawn(async move {
+        let data = Arc::new(payload);
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&data);
+            tokio::spawn(async move {
+                let Some((method, _path, _headers)) = read_req_header(&mut socket).await else {
+                    return;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(hdr.as_bytes()).await;
+                if method != "HEAD" {
+                    let _ = socket.write_all(&data).await;
+                }
+            });
+        }
+    });
+
+    let (dir, cfg) = temp_workspace("redownload");
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    let done = engine
+        .download_now(DownloadRequest::new(&url))
+        .await
+        .expect("initial download");
+    assert_eq!(done.status, DownloadStatus::Completed);
+
+    let _ = engine.redownload(&done.id).await.expect("redownload");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(rec) = engine.get_download(&done.id).expect("get") {
+            if rec.status == DownloadStatus::Completed && rec.final_path.exists() {
+                assert_eq!(
+                    compute_file_checksum(&rec.final_path, ChecksumAlgorithm::Sha256)
+                        .await
+                        .expect("sha"),
+                    expected_sha
+                );
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "redownload timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

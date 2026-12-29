@@ -11,6 +11,7 @@ import type {
   EngineSettingsPayload,
   GrabbedBatch,
   GrabbedLink,
+  InterceptPayload,
   LogEntry,
   MediaExtractInfo,
   ProbeMetadata,
@@ -98,6 +99,32 @@ export const api = {
     }),
   removeDomainSession: (host: string) =>
     invoke<DomainSession[]>("remove_domain_session", { host }),
+  browseFolder: (initialDir?: string) =>
+    invoke<string | null>("browse_folder", { initialDir }),
+  prestartInterceptDownload: (payload: AddDownloadPayload) =>
+    invoke<DownloadRecord>("prestart_intercept_download", { payload }),
+  commitInterceptDownload: (
+    downloadId: string,
+    saveDir: string,
+    filename: string,
+    startNow: boolean
+  ) =>
+    invoke<DownloadRecord>("commit_intercept_download", {
+      downloadId,
+      saveDir,
+      filename,
+      startNow,
+    }),
+  cancelInterceptDownload: (downloadId: string) =>
+    invoke<void>("cancel_intercept_download", { downloadId }),
+  deleteDownloadsBulk: (downloadIds: string[], deleteFiles: boolean) =>
+    invoke<number>("delete_downloads_bulk", { downloadIds, deleteFiles }),
+  pauseDownloadsBulk: (downloadIds: string[]) =>
+    invoke<number>("pause_downloads_bulk", { downloadIds }),
+  resumeDownloadsBulk: (downloadIds: string[]) =>
+    invoke<number>("resume_downloads_bulk", { downloadIds }),
+  redownloadItem: (downloadId: string) =>
+    invoke<DownloadRecord>("redownload_item", { downloadId }),
   refreshDownloadLink: (downloadId: string, newUrl: string) =>
     invoke<void>("refresh_download_link", { downloadId, newUrl }),
   deleteDownload: (downloadId: string, deleteFiles: boolean) =>
@@ -163,22 +190,10 @@ export const api = {
   onMediaGrab: (handler: (url: string) => void): Promise<UnlistenFn> =>
     listen<string>("vayulyn://media-grab", (evt) => handler(evt.payload)),
   onInterceptDownload: (
-    handler: (payload: {
-      url: string;
-      filename?: string | null;
-      referrer_page_url?: string | null;
-      headers?: Record<string, string>;
-    }) => void
+    handler: (payload: InterceptPayload) => void
   ): Promise<UnlistenFn> =>
-    listen("vayulyn://intercept-download", (evt) =>
-      handler(
-        evt.payload as {
-          url: string;
-          filename?: string | null;
-          referrer_page_url?: string | null;
-          headers?: Record<string, string>;
-        }
-      )
+    listen<InterceptPayload>("vayulyn://intercept-download", (evt) =>
+      handler(evt.payload)
     ),
   onBatchGrab: (handler: (rawText: string) => void): Promise<UnlistenFn> =>
     listen<string>("vayulyn://batch-grab", (evt) => handler(evt.payload)),

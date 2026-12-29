@@ -75,17 +75,30 @@ pub struct ExpectedChecksum {
     pub hex_digest: String,
 }
 
+const fn default_prefer_http1() -> bool {
+    true
+}
+
 /// Global engine configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
     /// Default directory where completed downloads are saved.
     pub default_download_dir: PathBuf,
+    /// Optional staging directory for temporary `.vayulyn.part` files (`None` = use `save_dir`).
+    #[serde(default)]
+    pub temp_download_dir: Option<PathBuf>,
     /// Path to the SQLite WAL database file.
     pub database_path: PathBuf,
     /// Maximum concurrent downloads running at the same time in the queue.
     pub max_concurrent_downloads: usize,
     /// Default maximum parallel connections per individual download.
     pub default_max_connections: usize,
+    /// Per-host connection limit exceptions (IDM-style, e.g. `fuckingfast.co -> 4`).
+    #[serde(default)]
+    pub host_connection_limits: BTreeMap<String, usize>,
+    /// Prefer independent HTTP/1.1 TCP sockets per segment worker (prevents HTTP/2 `HoL` stalls).
+    #[serde(default = "default_prefer_http1")]
+    pub prefer_http1_for_segments: bool,
     /// Minimum remaining segment size required before dynamic bisection splits it.
     pub min_split_bytes: u64,
     /// Optional global speed limit in bytes per second (`None` = unlimited).
@@ -104,13 +117,56 @@ pub struct EngineConfig {
     pub proxy_url: Option<String>,
 }
 
+impl EngineConfig {
+    /// Resolves effective max connections for `url`, honoring per-host exceptions
+    /// (exact host or parent domain suffix match) before falling back to request/default.
+    #[must_use]
+    pub fn resolve_connections_for_url(&self, raw_url: &str, requested: Option<usize>) -> usize {
+        if let Ok(parsed) = Url::parse(raw_url) {
+            if let Some(host_raw) = parsed.host_str() {
+                let host = host_raw.to_ascii_lowercase();
+                let clean = host.strip_prefix("www.").unwrap_or(&host);
+                let mut best: Option<(&str, usize)> = None;
+                for (k, &limit) in &self.host_connection_limits {
+                    let rule_host = k
+                        .trim()
+                        .to_ascii_lowercase()
+                        .strip_prefix("www.")
+                        .map_or_else(|| k.trim().to_ascii_lowercase(), str::to_string);
+                    if rule_host.is_empty() {
+                        continue;
+                    }
+                    if clean == rule_host {
+                        best = Some((k.as_str(), limit));
+                        break;
+                    }
+                    if clean.ends_with(&format!(".{rule_host}"))
+                        && best.is_none_or(|(prev, _)| k.len() > prev.len())
+                    {
+                        best = Some((k.as_str(), limit));
+                    }
+                }
+                if let Some((_, limit)) = best {
+                    return limit.clamp(1, 32);
+                }
+            }
+        }
+        requested
+            .unwrap_or(self.default_max_connections)
+            .clamp(1, 32)
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
             default_download_dir: PathBuf::from("downloads"),
+            temp_download_dir: None,
             database_path: PathBuf::from("vayulyn.db"),
             max_concurrent_downloads: 3,
             default_max_connections: 8,
+            host_connection_limits: BTreeMap::new(),
+            prefer_http1_for_segments: true,
             min_split_bytes: DEFAULT_MIN_SPLIT_BYTES,
             global_speed_limit_bps: None,
             max_retries_per_segment: 6,
@@ -178,5 +234,38 @@ mod tests {
         assert!(validate_proxy_url("ftp://127.0.0.1:21").is_err());
         assert!(validate_proxy_url("not-a-url").is_err());
         assert!(validate_proxy_url("socks5://").is_err());
+    }
+
+    #[test]
+    fn resolves_per_host_connection_exceptions_with_subdomain_match() {
+        let mut cfg = EngineConfig {
+            default_max_connections: 8,
+            ..EngineConfig::default()
+        };
+        cfg.host_connection_limits
+            .insert("fuckingfast.co".to_string(), 4);
+        cfg.host_connection_limits
+            .insert("github.com".to_string(), 16);
+
+        assert_eq!(
+            cfg.resolve_connections_for_url("https://fuckingfast.co/abc#part1.rar", Some(8)),
+            4
+        );
+        assert_eq!(
+            cfg.resolve_connections_for_url("https://dl2.fuckingfast.co/dl/xyz", Some(8)),
+            4
+        );
+        assert_eq!(
+            cfg.resolve_connections_for_url("https://github.com/org/repo/file.zip", None),
+            16
+        );
+        assert_eq!(
+            cfg.resolve_connections_for_url("https://example.org/file.iso", Some(6)),
+            6
+        );
+        assert_eq!(
+            cfg.resolve_connections_for_url("https://example.org/file.iso", None),
+            8
+        );
     }
 }

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-29
+
+### Added & Fixed (3-Tier Anti-Slop + CollectiveBrain Skills, Strict FIFO Queue, HTTP/1.1 Zero-Stall Engine, Multi-Popup Pre-Download & Dual Directories)
+- **3-Tier Skill Architecture & Anti-Slop Foundation (`DESIGN.md`, `.agents/`):**
+  - Integrated `miqdadbadjuber/anti-slop` (`DESIGN.md` + Tier-1 `.agents/rules/anti-slop.md`) and 6 progressive-disclosure Tier-2 skills modeled after `collectivebrain.de/en/skills` categories (`antislop-ui`, `antislop-code`, `rust-async-engine`, `telemetry-charts-ux`, `idm-parity-product`, `ultra-hardtest-qa`), plus Tier-3 Wave Activation Matrix (`.agents/SKILL_MATRIX.md`) keeping idle context minimal.
+- **Fixed Skipped Batch Parts (`part01,02,03` -> `part06`) via Strict FIFO `ConcurrencyGate` (`engine.rs`):**
+  - Replaced unordered `tokio::sync::Notify` wakeup with a synchronous `VecDeque<(seq, oneshot::Sender<()>)>` ticket assigned **before** `tokio::spawn` and persisted sequentially in `add_batch_downloads_pro` — guaranteeing exact FIFO execution order (`01,02,03 -> 04 -> 05 -> 06`).
+- **Fixed `0 B/s` Drops, Sawtooth Graph & 95% Tail Slowdowns (`engine.rs`, `config.rs`):**
+  - Added dedicated `.http1_only()` segmented data client (`prefer_http1_for_segments = true`) so every parallel worker owns an independent TCP congestion window (eliminating HTTP/2 Head-of-Line blocking).
+  - Moved byte metering straight to network chunk arrival + rolling **1.5s sliding-window smoother** (with `raw_speed_bps` overlay and `retry_count` tracking).
+  - Moved large NTFS `PartFileWriter::open` pre-allocation into `tokio::task::spawn_blocking`, lowered write coalescing to `128 KiB` with `500ms` max flush age, and relaxed SQLite WAL checkpoints to `2s`.
+- **Dual Final & Temporary Directories (`D:\Downloads` Default on Windows):**
+  - Added `default_download_dir` and `temp_download_dir` (auto-defaulting to `D:\Downloads` and `D:\Downloads\.vayulyn-temp` when `D:\Downloads` exists) + native silent Windows Folder Picker (`browse_folder` via PowerShell `-Sta`).
+- **Multi-Popup Pre-Download Intercept Dock (`InterceptQueueModal.tsx`, `companion.rs`, `lib.rs`):**
+  - Multiple browser-intercepted downloads (`part1`, `part2`, `part3`...) now stack simultaneously instead of overwriting each other, begin **pre-downloading immediately** into temp storage (`pre_download_on_dialog = true`), and support per-item edits or **Start All / Queue All Later / Cancel All**.
+- **IDM-Surpassing Multi-Select, Context Menu, Real-Time Charts & 5-Tab Settings:**
+  - Upgraded `SpeedSparkline` with continuous **500ms global throughput sampling**, **All Active vs Selected** toggle, dual-line smoothed+raw series, live Y-axis scale, **Stability %**, and retry/connection badges.
+  - Added header Select-All + row checkboxes, `Ctrl+Click`, `Shift+Click`, `Ctrl+A`, Quick-Select menu, Bulk Action Bar (clearly separating *Remove History Only* vs *Delete With Files*), right-click row Context Menu, `redownload_item`, plain-language **Error Diagnostics Card** (`errorDiagnostics.ts`), and organized 5-tab **SettingsModal** with **Per-Host Connection Exceptions**.
+
 ## [0.10.0] - 2026-12-29
 
 ### Added (Field-Ready Browser Session Bridge, Polite Batch Verification & Deep Transfer Hardening)
