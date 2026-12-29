@@ -18,7 +18,9 @@ import { api, formatBytes, formatDuration } from "../api";
 import type {
   AddDownloadPayload,
   ChecksumAlgorithm,
+  DuplicatePolicy,
   FileCategory,
+  GrabbedBatch,
   GrabbedLink,
   MediaExtractInfo,
   ProbeMetadata,
@@ -28,12 +30,13 @@ import type {
 import { translations, type Locale } from "../i18n";
 
 type ModalTab = "direct" | "media" | "batch";
-type BatchFilter = "downloadable" | "all" | FileCategory;
+type BatchFilter = "core" | "optional" | "downloadable" | "all" | FileCategory;
 
 interface Props {
   locale: Locale;
   defaultDir: string;
   defaultConnections: number;
+  defaultMaxConcurrent: number;
   initialTab?: ModalTab;
   initialUrl?: string;
   initialFilename?: string;
@@ -43,6 +46,7 @@ interface Props {
   autoProbe?: boolean;
   onClose: () => void;
   onSubmit: (payload: AddDownloadPayload) => Promise<void>;
+  onMaxConcurrentUpdated?: (maxConcurrent: number) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -50,6 +54,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   locale,
   defaultDir,
   defaultConnections,
+  defaultMaxConcurrent,
   initialTab = "direct",
   initialUrl = "",
   initialFilename = "",
@@ -59,6 +64,7 @@ export const AddDownloadModal: React.FC<Props> = ({
   autoProbe = false,
   onClose,
   onSubmit,
+  onMaxConcurrentUpdated,
   onNotify,
 }) => {
   const t = translations[locale];
@@ -101,9 +107,24 @@ export const AddDownloadModal: React.FC<Props> = ({
     new Set()
   );
 
-  // Batch / HTML LinkGrabber state
+  // Batch / HTML LinkGrabber Pro state
   const [batchText, setBatchText] = useState(initialBatchText);
   const [grabbedLinks, setGrabbedLinks] = useState<GrabbedLink[]>([]);
+  const [coreCount, setCoreCount] = useState(0);
+  const [optionalCount, setOptionalCount] = useState(0);
+  const [packageSubfolder, setPackageSubfolder] = useState("");
+  const [batchMaxConcurrent, setBatchMaxConcurrent] =
+    useState(defaultMaxConcurrent);
+  const [batchConnsPerFile, setBatchConnsPerFile] = useState(
+    Math.min(defaultConnections, 8)
+  );
+  const [batchSpeedCapKib, setBatchSpeedCapKib] = useState("");
+  const [batchDuplicatePolicy, setBatchDuplicatePolicy] =
+    useState<DuplicatePolicy>("skip");
+  const [batchResolveHosters, setBatchResolveHosters] = useState(true);
+  const [batchSearch, setBatchSearch] = useState("");
+  const [partRangeFrom, setPartRangeFrom] = useState("");
+  const [partRangeTo, setPartRangeTo] = useState("");
   const [verifiedMap, setVerifiedMap] = useState<Record<string, VerifiedLink>>(
     {}
   );
@@ -132,13 +153,27 @@ export const AddDownloadModal: React.FC<Props> = ({
     return new Set([entries[0].url]);
   };
 
-  const applyGrabbed = (links: GrabbedLink[]) => {
-    setGrabbedLinks(links);
+  const applyGrabbedBatch = (batch: GrabbedBatch) => {
+    setGrabbedLinks(batch.links);
+    setCoreCount(batch.core_count);
+    setOptionalCount(batch.optional_count);
+    setPackageSubfolder(batch.suggested_package ?? "");
     setVerifiedMap({});
+    // For multi-part packs with optional language/bonus files, pre-select Core Parts by default
+    // so users don't accidentally download 8 unused language packs unless they want them!
     const defaults = new Set(
-      links.filter((l) => l.likely_downloadable).map((l) => l.url)
+      batch.links
+        .filter((l) =>
+          batch.core_count > 0 && batch.optional_count > 0
+            ? l.likely_downloadable && !l.is_optional
+            : l.likely_downloadable
+        )
+        .map((l) => l.url)
     );
     setSelectedBatchUrls(defaults);
+    setBatchFilter(
+      batch.core_count > 0 && batch.optional_count > 0 ? "downloadable" : "downloadable"
+    );
   };
 
   useEffect(() => {
@@ -184,8 +219,8 @@ export const AddDownloadModal: React.FC<Props> = ({
 
     if (autoProbe && initialTab === "batch" && initialBatchText) {
       void api
-        .extractGrabbedLinks(initialBatchText)
-        .then(applyGrabbed)
+        .extractGrabbedBatch(initialBatchText)
+        .then(applyGrabbedBatch)
         .catch(() => {});
     }
   }, []);
@@ -376,9 +411,9 @@ export const AddDownloadModal: React.FC<Props> = ({
     const raw = overrideText ?? batchText;
     setError(null);
     try {
-      const links = await api.extractGrabbedLinks(raw);
-      applyGrabbed(links);
-      if (links.length === 0) {
+      const batch = await api.extractGrabbedBatch(raw);
+      applyGrabbedBatch(batch);
+      if (batch.links.length === 0) {
         setError("No valid HTTP/HTTPS URLs found in the pasted text/HTML.");
       }
     } catch (err) {
@@ -387,14 +422,43 @@ export const AddDownloadModal: React.FC<Props> = ({
   };
 
   const visibleBatchLinks = useMemo(() => {
+    const q = batchSearch.trim().toLowerCase();
     return grabbedLinks.filter((item) => {
       const verified = verifiedMap[item.url];
-      const cat = verified ? verified.category : item.category;
+      const cat = (verified ? verified.category : item.category).toLowerCase();
+      if (q) {
+        const name = (verified?.filename || item.guessed_filename).toLowerCase();
+        if (!name.includes(q) && !item.url.toLowerCase().includes(q)) {
+          return false;
+        }
+      }
       if (batchFilter === "all") return true;
       if (batchFilter === "downloadable") return item.likely_downloadable;
+      if (batchFilter === "core")
+        return item.likely_downloadable && !item.is_optional;
+      if (batchFilter === "optional")
+        return item.likely_downloadable && Boolean(item.is_optional);
       return cat === batchFilter;
     });
-  }, [grabbedLinks, verifiedMap, batchFilter]);
+  }, [grabbedLinks, verifiedMap, batchFilter, batchSearch]);
+
+  const handleSelectPartRange = () => {
+    const fromNum = Number(partRangeFrom);
+    const toNum = Number(partRangeTo);
+    if (!Number.isFinite(fromNum) || !Number.isFinite(toNum) || fromNum <= 0 || toNum < fromNum) {
+      return;
+    }
+    const matching = grabbedLinks
+      .filter(
+        (l) =>
+          l.part_number !== null &&
+          l.part_number !== undefined &&
+          l.part_number >= fromNum &&
+          l.part_number <= toNum
+      )
+      .map((l) => l.url);
+    setSelectedBatchUrls(new Set(matching));
+  };
 
   const handleVerifyAllBatch = async () => {
     const urlsToVerify = visibleBatchLinks.map((l) => l.url);
@@ -402,7 +466,11 @@ export const AddDownloadModal: React.FC<Props> = ({
     setVerifyingBatch(true);
     setError(null);
     try {
-      const results = await api.verifyBatchUrls(urlsToVerify);
+      const results = await api.verifyBatchUrls(
+        urlsToVerify,
+        {},
+        batchResolveHosters
+      );
       const nextMap: Record<string, VerifiedLink> = { ...verifiedMap };
       for (const r of results) {
         nextMap[r.url] = r;
@@ -416,8 +484,9 @@ export const AddDownloadModal: React.FC<Props> = ({
         return next;
       });
       const onlineCount = results.filter((r) => r.online).length;
+      const resolvedCount = results.filter((r) => r.was_resolved).length;
       onNotify(
-        `Verified ${results.length} link(s): ${onlineCount} Online, ${results.length - onlineCount} Offline.`
+        `Verified ${results.length} link(s): ${onlineCount} Online${resolvedCount > 0 ? ` (${resolvedCount} hoster pages resolved)` : ""}, ${results.length - onlineCount} Offline.`
       );
     } catch (err) {
       setError(String(err));
@@ -436,18 +505,43 @@ export const AddDownloadModal: React.FC<Props> = ({
   }, [selectedBatchUrls, verifiedMap]);
 
   const handleQueueBatch = async () => {
-    const urls = Array.from(selectedBatchUrls);
-    if (urls.length === 0) return;
+    const selectedItems = grabbedLinks
+      .filter((l) => selectedBatchUrls.has(l.url))
+      .map((l) => {
+        const v = verifiedMap[l.url];
+        return {
+          // Keep original landing URL so engine resolves a FRESH direct token Just-In-Time
+          // when this item's concurrency slot arrives (prevents mid-queue token expiration!).
+          url: l.url,
+          filename: v?.filename || l.guessed_filename,
+          content_length: v?.content_length ?? null,
+          supports_range: v?.supports_range ?? true,
+          referrer_page_url: l.url,
+        };
+      });
+    if (selectedItems.length === 0) return;
     setSubmitting(true);
     setError(null);
     try {
-      const added = await api.addBatchDownloads(
-        urls,
-        saveDir.trim() || undefined,
-        connections,
-        startBatchNow
+      const capNum = Number(batchSpeedCapKib);
+      const added = await api.addBatchDownloadsPro({
+        items: selectedItems,
+        save_dir: saveDir.trim() || undefined,
+        package_subfolder: packageSubfolder.trim() || undefined,
+        max_concurrent_downloads: batchMaxConcurrent,
+        max_connections_per_file: batchConnsPerFile,
+        speed_limit_bps_per_file:
+          Number.isFinite(capNum) && capNum > 0
+            ? Math.round(capNum * 1024)
+            : undefined,
+        duplicate_policy: batchDuplicatePolicy,
+        start_immediately: startBatchNow,
+      });
+      onMaxConcurrentUpdated?.(batchMaxConcurrent);
+      const skipped = added.filter((r) => r.status === "completed").length;
+      onNotify(
+        `Queued ${added.length} item(s) (max ${batchMaxConcurrent} concurrent${skipped > 0 ? `, ${skipped} already on disk skipped` : ""}).`
       );
-      onNotify(`Queued ${added.length} download(s) from LinkGrabber.`);
       onClose();
     } catch (err) {
       setError(String(err));
@@ -1040,13 +1134,13 @@ export const AddDownloadModal: React.FC<Props> = ({
           )}
 
           {tab === "batch" && (
-            <div className="space-y-3.5">
+            <div className="space-y-3">
               <div>
                 <label className="mb-1 block text-xs font-medium text-[var(--text-secondary)]">
-                  Paste raw HTML (<code>&lt;a href="..."&gt;</code>), JSON, Markdown, clipboard text, or IDM patterns (<code>part_[01..10].zip</code>)
+                  Paste raw HTML (<code>&lt;div&gt;&lt;a href="...#part01.rar"&gt;</code>), JSON, Markdown, clipboard text, or IDM patterns (<code>part_[01..10].zip</code>)
                 </label>
                 <textarea
-                  rows={4}
+                  rows={3}
                   value={batchText}
                   onChange={(e) => setBatchText(e.target.value)}
                   onPaste={(e) => {
@@ -1055,21 +1149,32 @@ export const AddDownloadModal: React.FC<Props> = ({
                       setTimeout(() => void handleParseBatch(pasted), 60);
                     }
                   }}
-                  placeholder='<a href="https://cdn.example.com/archive_[01..05].zip">Part</a>&#10;https://cdn.example.com/manual.pdf'
+                  placeholder='<a href="https://host.example/id#Archive.part01.rar">Archive.part01.rar</a>'
                   className={`${inputClass} font-mono text-[11px]`}
                 />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
-                  <input
-                    type="checkbox"
-                    checked={startBatchNow}
-                    onChange={(e) => setStartBatchNow(e.target.checked)}
-                    className="accent-[var(--accent)]"
-                  />
-                  Start immediately (uncheck to queue for Scheduler)
-                </label>
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={batchResolveHosters}
+                      onChange={(e) => setBatchResolveHosters(e.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    Auto-Resolve File Hoster Pages
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                    <input
+                      type="checkbox"
+                      checked={startBatchNow}
+                      onChange={(e) => setStartBatchNow(e.target.checked)}
+                      className="accent-[var(--accent)]"
+                    />
+                    Start Queue Immediately
+                  </label>
+                </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1091,28 +1196,111 @@ export const AddDownloadModal: React.FC<Props> = ({
                       <ShieldCheck className="h-3.5 w-3.5" />
                     )}
                     {verifyingBatch
-                      ? "Verifying Live..."
+                      ? "Resolving & Verifying..."
                       : `Verify & Validate (${visibleBatchLinks.length})`}
                   </button>
                 </div>
               </div>
 
+              {/* Complete Batch Queue & Concurrency Settings Panel */}
+              <div className="grid grid-cols-2 gap-2.5 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="col-span-2">
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    Package Subfolder (auto-grouped)
+                  </label>
+                  <input
+                    type="text"
+                    value={packageSubfolder}
+                    onChange={(e) => setPackageSubfolder(e.target.value)}
+                    placeholder="(optional, e.g. Game_Pack)"
+                    className={`${inputClass} font-mono text-[11px]`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    Max Concurrent
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={batchMaxConcurrent}
+                    onChange={(e) =>
+                      setBatchMaxConcurrent(
+                        Math.max(1, Math.min(16, Number(e.target.value) || 1))
+                      )
+                    }
+                    className={`${inputClass} tabular-nums font-mono`}
+                    title="Maximum simultaneous active file downloads (applied live)"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    Conns / File
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={32}
+                    value={batchConnsPerFile}
+                    onChange={(e) =>
+                      setBatchConnsPerFile(
+                        Math.max(1, Math.min(32, Number(e.target.value) || 1))
+                      )
+                    }
+                    className={`${inputClass} tabular-nums font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    Cap / File (KiB/s)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={batchSpeedCapKib}
+                    onChange={(e) => setBatchSpeedCapKib(e.target.value)}
+                    placeholder="0 = max"
+                    className={`${inputClass} tabular-nums font-mono`}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+                    If File Exists
+                  </label>
+                  <select
+                    value={batchDuplicatePolicy}
+                    onChange={(e) =>
+                      setBatchDuplicatePolicy(e.target.value as DuplicatePolicy)
+                    }
+                    className={inputClass}
+                  >
+                    <option value="skip">Skip Existing</option>
+                    <option value="rename">Auto-Rename</option>
+                    <option value="overwrite">Overwrite</option>
+                  </select>
+                </div>
+              </div>
+
               {grabbedLinks.length > 0 && (
                 <div className="space-y-2 rounded-md border border-[var(--border)] bg-[var(--bg-chrome)] p-3">
+                  {/* Category / Core vs Optional Filter Pills + Search + Part Range */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap gap-1">
                       {(
                         [
-                          "downloadable",
-                          "all",
-                          "Videos",
-                          "Archives",
-                          "Programs",
-                          "Documents",
-                          "Audio",
-                          "Images",
-                        ] as BatchFilter[]
-                      ).map((flt) => (
+                          ["downloadable", `Downloadable (${coreCount + optionalCount})`],
+                          ...(coreCount > 0 ? [["core", `Core Parts (${coreCount})`]] : []),
+                          ...(optionalCount > 0
+                            ? [["optional", `Optional (${optionalCount})`]]
+                            : []),
+                          ["all", `All (${grabbedLinks.length})`],
+                          ["archives", "Archives"],
+                          ["videos", "Videos"],
+                          ["programs", "Programs"],
+                          ["documents", "Documents"],
+                        ] as [BatchFilter, string][]
+                      ).map(([flt, label]) => (
                         <button
                           key={flt}
                           type="button"
@@ -1123,16 +1311,57 @@ export const AddDownloadModal: React.FC<Props> = ({
                               : "bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
                           }`}
                         >
-                          {flt === "downloadable"
-                            ? "Downloadable"
-                            : flt === "all"
-                              ? `All (${grabbedLinks.length})`
-                              : flt}
+                          {label}
                         </button>
                       ))}
                     </div>
 
-                    <div className="flex items-center gap-2 text-[11px]">
+                    <input
+                      type="text"
+                      value={batchSearch}
+                      onChange={(e) => setBatchSearch(e.target.value)}
+                      placeholder="Filter filename (e.g. part, japanese)..."
+                      className="w-48 rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                    />
+                  </div>
+
+                  {/* Quick Select Bar + Part Range Selector */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {coreCount > 0 && optionalCount > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedBatchUrls(
+                                new Set(
+                                  grabbedLinks
+                                    .filter((l) => l.likely_downloadable && !l.is_optional)
+                                    .map((l) => l.url)
+                                )
+                              )
+                            }
+                            className="font-semibold text-[var(--accent)] hover:underline"
+                          >
+                            Core Only ({coreCount})
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedBatchUrls(
+                                new Set(
+                                  grabbedLinks
+                                    .filter((l) => l.likely_downloadable)
+                                    .map((l) => l.url)
+                                )
+                              )
+                            }
+                            className="font-medium text-[var(--text-secondary)] hover:underline"
+                          >
+                            Core + Optional ({coreCount + optionalCount})
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -1167,15 +1396,47 @@ export const AddDownloadModal: React.FC<Props> = ({
                         Clear
                       </button>
                     </div>
+
+                    {grabbedLinks.some((l) => l.part_number !== null && l.part_number !== undefined) && (
+                      <div className="flex items-center gap-1">
+                        <span className="text-[10px] text-[var(--text-muted)]">
+                          Parts:
+                        </span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={partRangeFrom}
+                          onChange={(e) => setPartRangeFrom(e.target.value)}
+                          placeholder="1"
+                          className="tabular-nums w-12 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                        <span className="text-[10px] text-[var(--text-muted)]">–</span>
+                        <input
+                          type="number"
+                          min={1}
+                          value={partRangeTo}
+                          onChange={(e) => setPartRangeTo(e.target.value)}
+                          placeholder="20"
+                          className="tabular-nums w-12 rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleSelectPartRange}
+                          className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          Pick
+                        </button>
+                      </div>
+                    )}
                   </div>
 
-                  <div className="max-h-56 overflow-y-auto rounded border border-[var(--border)] bg-[var(--bg-surface)]">
+                  <div className="max-h-52 overflow-y-auto rounded border border-[var(--border)] bg-[var(--bg-surface)]">
                     <table className="w-full text-left text-[11px]">
                       <thead className="sticky top-0 border-b border-[var(--border)] bg-[var(--bg-chrome)] text-[10px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
                         <tr>
                           <th className="w-7 px-2 py-1.5"></th>
                           <th className="px-2 py-1.5">Filename / URL</th>
-                          <th className="px-2 py-1.5">Category</th>
+                          <th className="px-2 py-1.5">Tag</th>
                           <th className="px-2 py-1.5">Size</th>
                           <th className="px-2 py-1.5">Status</th>
                         </tr>
@@ -1207,7 +1468,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                                   className="accent-[var(--accent)]"
                                 />
                               </td>
-                              <td className="max-w-[260px] px-2 py-1.5">
+                              <td className="max-w-[280px] px-2 py-1.5">
                                 <div className="truncate font-medium text-[var(--text-primary)]">
                                   {displayName}
                                 </div>
@@ -1216,9 +1477,21 @@ export const AddDownloadModal: React.FC<Props> = ({
                                 </div>
                               </td>
                               <td className="px-2 py-1.5">
-                                <span className="rounded border border-[var(--border)] bg-[var(--bg-chrome)] px-1.5 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                                  {displayCat}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {item.part_number ? (
+                                    <span className="tabular-nums rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[var(--accent)]">
+                                      P{String(item.part_number).padStart(2, "0")}
+                                    </span>
+                                  ) : item.is_optional ? (
+                                    <span className="rounded border border-[var(--warn-border)] bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)]">
+                                      Optional
+                                    </span>
+                                  ) : (
+                                    <span className="rounded border border-[var(--border)] bg-[var(--bg-chrome)] px-1.5 py-0.5 text-[10px] capitalize text-[var(--text-secondary)]">
+                                      {displayCat}
+                                    </span>
+                                  )}
+                                </div>
                               </td>
                               <td className="tabular-nums px-2 py-1.5 font-mono text-[var(--text-secondary)]">
                                 {v ? formatBytes(v.content_length) : "—"}
@@ -1228,10 +1501,17 @@ export const AddDownloadModal: React.FC<Props> = ({
                                   v.online ? (
                                     <span className="inline-flex items-center gap-1 rounded border border-[var(--success-border)] bg-[var(--success-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--success)]">
                                       <CheckCircle2 className="h-3 w-3" />
-                                      Online
+                                      {v.was_resolved ? "Resolved" : "Online"}
                                       {v.supports_range && (
                                         <Zap className="h-2.5 w-2.5 text-[var(--accent)]" />
                                       )}
+                                    </span>
+                                  ) : v.needs_browser ? (
+                                    <span
+                                      className="inline-flex items-center gap-1 rounded border border-[var(--warn-border)] bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)]"
+                                      title={v.error ?? "CAPTCHA verification needed"}
+                                    >
+                                      CAPTCHA
                                     </span>
                                   ) : (
                                     <span
@@ -1244,7 +1524,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                                   )
                                 ) : item.likely_downloadable ? (
                                   <span className="text-[10px] text-[var(--text-muted)]">
-                                    Unchecked
+                                    Ready
                                   </span>
                                 ) : (
                                   <span className="text-[10px] text-[var(--warn)]">
@@ -1259,13 +1539,18 @@ export const AddDownloadModal: React.FC<Props> = ({
                     </table>
                   </div>
 
-                  <div className="tabular-nums flex items-center justify-between text-[11px] text-[var(--text-secondary)]">
+                  <div className="tabular-nums flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
                     <span>
                       Selected:{" "}
                       <strong className="text-[var(--text-primary)]">
                         {selectedBatchUrls.size}
                       </strong>{" "}
-                      / {grabbedLinks.length} links
+                      / {grabbedLinks.length} links · Dest:{" "}
+                      <code className="text-[10px]">
+                        {packageSubfolder.trim()
+                          ? `${saveDir}\\${packageSubfolder.trim()}`
+                          : saveDir}
+                      </code>
                     </span>
                     {selectedBatchTotalBytes > 0 && (
                       <span className="font-mono font-semibold text-[var(--success)]">
@@ -1293,7 +1578,7 @@ export const AddDownloadModal: React.FC<Props> = ({
                   className={primaryBtnClass}
                 >
                   {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  Queue {selectedBatchUrls.size} Selected Download(s)
+                  Queue {selectedBatchUrls.size} Download(s) (Max {batchMaxConcurrent} Parallel)
                 </button>
               </div>
             </div>

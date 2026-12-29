@@ -20,8 +20,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Semaphore;
 use vayulyn_core::{
     batch::{
-        extract_and_expand_urls, extract_grabbed_links as core_extract_grabbed_links,
-        verify_batch_urls as core_verify_batch_urls, GrabbedLink, VerifiedLink,
+        extract_and_expand_urls, extract_grabbed_batch as core_extract_grabbed_batch,
+        extract_grabbed_links as core_extract_grabbed_links,
+        verify_batch_urls as core_verify_batch_urls, GrabbedBatch, GrabbedLink, VerifiedLink,
     },
     dash::download_dash_stream,
     hls::download_hls_stream,
@@ -33,7 +34,7 @@ use vayulyn_core::{
     },
     sanitizer::sanitize_filename,
     DownloadEngine, DownloadEvent, DownloadProgress, DownloadRecord, DownloadRequest,
-    DownloadStatus, EngineConfig, ExpectedChecksum, ProbeMetadata, Segment,
+    DownloadStatus, DuplicatePolicy, EngineConfig, ExpectedChecksum, ProbeMetadata, Segment,
 };
 
 const fn default_max_concurrent() -> usize {
@@ -272,6 +273,33 @@ async fn add_and_start_download(
     Ok(rec)
 }
 
+#[derive(Debug, Deserialize)]
+struct BatchQueueItem {
+    url: String,
+    filename: Option<String>,
+    content_length: Option<u64>,
+    #[serde(default = "default_true")]
+    supports_range: bool,
+    referrer_page_url: Option<String>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchQueuePayload {
+    items: Vec<BatchQueueItem>,
+    save_dir: Option<String>,
+    package_subfolder: Option<String>,
+    max_concurrent_downloads: Option<usize>,
+    max_connections_per_file: Option<usize>,
+    speed_limit_bps_per_file: Option<u64>,
+    #[serde(default)]
+    duplicate_policy: DuplicatePolicy,
+    start_immediately: bool,
+}
+
 #[tauri::command]
 fn expand_batch_urls(raw_text: String) -> Vec<String> {
     extract_and_expand_urls(&raw_text)
@@ -283,13 +311,128 @@ fn extract_grabbed_links(raw_text: String) -> Vec<GrabbedLink> {
 }
 
 #[tauri::command]
+fn extract_grabbed_batch(raw_text: String) -> GrabbedBatch {
+    core_extract_grabbed_batch(&raw_text)
+}
+
+#[tauri::command]
 async fn verify_batch_urls(
     state: State<'_, AppState>,
     urls: Vec<String>,
     headers: Option<BTreeMap<String, String>>,
+    resolve_hosters: Option<bool>,
 ) -> Result<Vec<VerifiedLink>, String> {
     let hdrs = headers.unwrap_or_default();
-    Ok(core_verify_batch_urls(state.engine.http_client(), &urls, &hdrs, 8).await)
+    let resolve = resolve_hosters.unwrap_or(true);
+    state.logger.info(
+        "batch",
+        format!(
+            "Verifying {} batch URL(s) (resolve_hosters={resolve})",
+            urls.len()
+        ),
+    );
+    let results =
+        core_verify_batch_urls(state.engine.http_client(), &urls, &hdrs, 6, resolve).await;
+    let online = results.iter().filter(|r| r.online).count();
+    let resolved = results.iter().filter(|r| r.was_resolved).count();
+    state.logger.info(
+        "batch",
+        format!(
+            "Batch verification done: {online}/{} online ({resolved} hoster pages resolved)",
+            results.len()
+        ),
+    );
+    Ok(results)
+}
+
+#[tauri::command]
+async fn add_batch_downloads_pro(
+    state: State<'_, AppState>,
+    payload: BatchQueuePayload,
+) -> Result<Vec<DownloadRecord>, String> {
+    let fallback_conns = state
+        .settings_lock
+        .lock()
+        .map(|g| g.default_max_connections)
+        .unwrap_or_else(|_| default_max_conns());
+
+    if let Some(max_c) = payload.max_concurrent_downloads {
+        let clamped = max_c.clamp(1, 16);
+        state.engine.set_max_concurrent_downloads(clamped);
+        if let Ok(mut guard) = state.settings_lock.lock() {
+            guard.max_concurrent_downloads = clamped;
+            save_persisted_settings(&state.settings_path, &guard);
+        }
+    }
+
+    let base_dir = payload
+        .save_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || state.engine.config().default_download_dir.clone(),
+            PathBuf::from,
+        );
+
+    let target_dir = payload
+        .package_subfolder
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or(base_dir.clone(), |sub| {
+            base_dir.join(sanitize_filename(sub))
+        });
+
+    let conns = payload
+        .max_connections_per_file
+        .unwrap_or(fallback_conns)
+        .clamp(1, 32);
+    let speed_cap = payload.speed_limit_bps_per_file.filter(|&v| v > 0);
+
+    state.logger.info(
+        "batch",
+        format!(
+            "Queueing {} batch item(s) -> {} (max_concurrent={}, conns/file={}, dup={:?}, start={})",
+            payload.items.len(),
+            target_dir.display(),
+            state.engine.max_concurrent_downloads(),
+            conns,
+            payload.duplicate_policy,
+            payload.start_immediately
+        ),
+    );
+
+    let mut added = Vec::with_capacity(payload.items.len());
+    for item in payload.items {
+        let req = DownloadRequest {
+            url: item.url,
+            save_dir: Some(target_dir.clone()),
+            filename: item.filename.filter(|s| !s.trim().is_empty()),
+            referrer_page_url: item.referrer_page_url,
+            headers: BTreeMap::new(),
+            max_connections: Some(conns),
+            speed_limit_bps: speed_cap,
+            expected_checksum: None,
+        };
+        if let Ok(rec) = state
+            .engine
+            .queue_download_lazy(
+                req,
+                item.content_length,
+                item.supports_range,
+                payload.duplicate_policy,
+            )
+            .await
+        {
+            if payload.start_immediately && rec.status != DownloadStatus::Completed {
+                let _ = state.engine.start_background(&rec.id);
+            }
+            added.push(rec);
+        }
+    }
+
+    Ok(added)
 }
 
 #[tauri::command]
@@ -300,31 +443,30 @@ async fn add_batch_downloads(
     max_connections: Option<usize>,
     start_immediately: bool,
 ) -> Result<Vec<DownloadRecord>, String> {
-    let fallback_conns = state
-        .settings_lock
-        .lock()
-        .map(|g| g.default_max_connections)
-        .unwrap_or_else(|_| default_max_conns());
-    let mut added = Vec::new();
-    for url in urls {
-        let req = DownloadRequest {
+    let items = urls
+        .into_iter()
+        .map(|url| BatchQueueItem {
             url,
-            save_dir: save_dir.as_ref().map(PathBuf::from),
             filename: None,
+            content_length: None,
+            supports_range: true,
             referrer_page_url: None,
-            headers: BTreeMap::new(),
-            max_connections: max_connections.or(Some(fallback_conns)),
-            speed_limit_bps: None,
-            expected_checksum: None,
-        };
-        if let Ok(rec) = state.engine.add_download(req).await {
-            if start_immediately {
-                let _ = state.engine.start_background(&rec.id);
-            }
-            added.push(rec);
-        }
-    }
-    Ok(added)
+        })
+        .collect();
+    add_batch_downloads_pro(
+        state,
+        BatchQueuePayload {
+            items,
+            save_dir,
+            package_subfolder: None,
+            max_concurrent_downloads: None,
+            max_connections_per_file: max_connections,
+            speed_limit_bps_per_file: None,
+            duplicate_policy: DuplicatePolicy::Rename,
+            start_immediately,
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -537,6 +679,9 @@ fn update_engine_settings(
         .engine
         .set_global_speed_limit(clean.global_speed_limit_bps);
     state
+        .engine
+        .set_max_concurrent_downloads(clean.max_concurrent_downloads);
+    state
         .automation
         .auto_sort
         .store(clean.auto_sort, Ordering::Relaxed);
@@ -560,11 +705,29 @@ fn update_engine_settings(
 }
 
 #[tauri::command]
+fn set_max_concurrent_downloads(state: State<'_, AppState>, max_concurrent: usize) -> EngineInfo {
+    let clamped = max_concurrent.clamp(1, 16);
+    state.engine.set_max_concurrent_downloads(clamped);
+    if let Ok(mut guard) = state.settings_lock.lock() {
+        guard.max_concurrent_downloads = clamped;
+        save_persisted_settings(&state.settings_path, &guard);
+    }
+    state.logger.info(
+        "engine",
+        format!("Updated live max concurrent downloads to {clamped}"),
+    );
+    build_engine_info(&state)
+}
+
+#[tauri::command]
 fn reset_optimal_settings(state: State<'_, AppState>) -> EngineInfo {
     let optimal = PersistedSettings::default();
     state
         .engine
         .set_global_speed_limit(optimal.global_speed_limit_bps);
+    state
+        .engine
+        .set_max_concurrent_downloads(optimal.max_concurrent_downloads);
     state
         .automation
         .auto_sort
@@ -1385,8 +1548,10 @@ pub fn run() {
             add_and_start_download,
             expand_batch_urls,
             extract_grabbed_links,
+            extract_grabbed_batch,
             verify_batch_urls,
             add_batch_downloads,
+            add_batch_downloads_pro,
             download_stream_url,
             pause_download,
             resume_download,
@@ -1394,6 +1559,7 @@ pub fn run() {
             refresh_download_link,
             delete_download,
             set_global_speed_limit,
+            set_max_concurrent_downloads,
             set_automation_flags,
             update_engine_settings,
             reset_optimal_settings,

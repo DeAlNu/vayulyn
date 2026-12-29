@@ -13,13 +13,15 @@ export type SegmentStatus = "pending" | "active" | "completed";
 export type ChecksumAlgorithm = "sha256" | "blake3";
 
 export type FileCategory =
-  | "Videos"
-  | "Audio"
-  | "Archives"
-  | "Programs"
-  | "Documents"
-  | "Images"
-  | "Other";
+  | "videos"
+  | "audio"
+  | "archives"
+  | "programs"
+  | "documents"
+  | "images"
+  | "other";
+
+export type DuplicatePolicy = "rename" | "skip" | "overwrite";
 
 export interface ExpectedChecksum {
   algorithm: ChecksumAlgorithm;
@@ -182,6 +184,15 @@ export interface GrabbedLink {
   guessed_filename: string;
   category: FileCategory;
   likely_downloadable: boolean;
+  is_optional?: boolean;
+  part_number?: number | null;
+}
+
+export interface GrabbedBatch {
+  links: GrabbedLink[];
+  suggested_package?: string | null;
+  core_count: number;
+  optional_count: number;
 }
 
 export interface VerifiedLink {
@@ -192,7 +203,29 @@ export interface VerifiedLink {
   supports_range: boolean;
   content_type?: string | null;
   category: FileCategory;
+  resolved_url?: string | null;
+  was_resolved?: boolean;
+  needs_browser?: boolean;
   error?: string | null;
+}
+
+export interface BatchQueueItem {
+  url: string;
+  filename?: string | null;
+  content_length?: number | null;
+  supports_range?: boolean;
+  referrer_page_url?: string | null;
+}
+
+export interface BatchQueuePayload {
+  items: BatchQueueItem[];
+  save_dir?: string;
+  package_subfolder?: string;
+  max_concurrent_downloads?: number;
+  max_connections_per_file?: number;
+  speed_limit_bps_per_file?: number;
+  duplicate_policy?: DuplicatePolicy;
+  start_immediately: boolean;
 }
 
 export type LogLevel = "DEBUG" | "INFO" | "WARN" | "ERROR";

@@ -1,16 +1,19 @@
-//! JDownloader-Pro Grade HTML/JSON/Markdown Deep `LinkGrabber`, Batch Pattern Expander,
-//! and Concurrent Live Link Verifier.
+//! JDownloader-Pro Grade HTML/JSON/Markdown Deep `LinkGrabber`, Multi-Part Package Analyzer,
+//! Batch Pattern Expander, and Hoster-Aware Concurrent Live Link Verifier.
 //!
 //! Capabilities:
 //! - Extracts links from raw HTML (`href="..."`, `src="..."`, `data-url="..."`), JSON
 //!   escaped URLs (`https:\/\/...`), Markdown links, and unstructured clipboard text.
+//! - Extracts true human filenames from `#fragment` tags (e.g. `https://host/id#Archive.part01.rar`)
+//!   and `<a>` anchor labels, detects multi-part sequence numbers (`.part01`..`.part42`),
+//!   separates core archive parts from optional/bonus/voiceover files, and suggests a clean
+//!   package subfolder name automatically.
 //! - Expands IDM-style numeric (`[01..10]`) and alphabetic (`[a..e]`) patterns.
-//! - Classifies every link by category & downloadability score, filtering out web noise
-//!   (`.css`, `.js`, favicon, trackers) unless requested.
-//! - Concurrently probes candidate URLs (`verify_batch_urls`) to report Online/Expired/Error
-//!   status, resolved filename, byte size, and multi-segment range capability before downloading.
+//! - Concurrently probes and resolves file-hoster landing pages (`verify_batch_urls`) to report
+//!   Online/Offline/CAPTCHA status, direct binary URL, true filename, byte size, and range support.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::time::Duration;
 
 use reqwest::Client;
@@ -20,6 +23,8 @@ use tokio::task::JoinSet;
 
 use crate::hooks::FileCategory;
 use crate::probe::{probe_url, ProbeMetadata};
+use crate::resolver::{extract_fragment_filename, is_html_content_type, resolve_direct_download};
+use crate::sanitizer::sanitize_filename;
 
 /// Maximum URLs generated from a single batch pattern to prevent accidental overload.
 pub const MAX_BATCH_EXPANSION: usize = 500;
@@ -33,9 +38,25 @@ pub struct GrabbedLink {
     /// `true` for obvious downloadable assets (archives, media, installers, docs, streams, or file paths);
     /// `false` for web scaffolding (`.css`, `.js`, `.svg`, `.woff2`, analytics).
     pub likely_downloadable: bool,
+    /// `true` for optional/bonus/language packs (e.g., `optional`, `selective`, `bonus`, `-vo.bin`).
+    #[serde(default)]
+    pub is_optional: bool,
+    /// Parsed multi-part archive index if present (e.g. `.part01.rar` -> `Some(1)`).
+    #[serde(default)]
+    pub part_number: Option<u32>,
+}
+
+/// Complete package analysis returned by [`extract_grabbed_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrabbedBatch {
+    pub links: Vec<GrabbedLink>,
+    pub suggested_package: Option<String>,
+    pub core_count: usize,
+    pub optional_count: usize,
 }
 
 /// Live network verification result for a single candidate link.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifiedLink {
     pub url: String,
@@ -45,6 +66,12 @@ pub struct VerifiedLink {
     pub supports_range: bool,
     pub content_type: Option<String>,
     pub category: FileCategory,
+    #[serde(default)]
+    pub resolved_url: Option<String>,
+    #[serde(default)]
+    pub was_resolved: bool,
+    #[serde(default)]
+    pub needs_browser: bool,
     pub error: Option<String>,
 }
 
@@ -142,16 +169,16 @@ pub fn expand_pattern(template: &str) -> Vec<String> {
 /// JSON payloads, Markdown, or plain clipboard text, expanding any `[start..end]` patterns.
 #[must_use]
 pub fn extract_grabbed_links(raw_input: &str) -> Vec<GrabbedLink> {
-    // Normalize common HTML entities and JSON-escaped slashes so links inside copied HTML/JSON work cleanly.
     let normalized = raw_input
         .replace("&amp;", "&")
         .replace("&#38;", "&")
         .replace("\\/", "/");
 
+    let anchor_labels = extract_anchor_text_map(&normalized);
+
     let mut seen = BTreeSet::new();
     let mut results = Vec::new();
 
-    // Scan for every `http://` or `https://` substring regardless of surrounding HTML attributes (`href="..."`, etc.).
     let bytes = normalized.as_bytes();
     let mut pos = 0;
     while pos < bytes.len() {
@@ -182,20 +209,98 @@ pub fn extract_grabbed_links(raw_input: &str) -> Vec<GrabbedLink> {
 
         for expanded in expand_pattern(candidate) {
             if url::Url::parse(&expanded).is_ok() && seen.insert(expanded.clone()) {
-                let guessed_filename = ProbeMetadata::filename_from_url(&expanded);
+                let guessed_filename = extract_fragment_filename(&expanded)
+                    .or_else(|| {
+                        anchor_labels
+                            .get(&expanded)
+                            .and_then(|label| filename_from_anchor_label(label))
+                    })
+                    .unwrap_or_else(|| ProbeMetadata::filename_from_url(&expanded));
+
                 let category = FileCategory::from_filename(&guessed_filename);
                 let likely_downloadable = is_likely_downloadable(&expanded, &guessed_filename);
+                let is_optional = detect_optional_file(&guessed_filename);
+                let part_number = parse_part_number(&guessed_filename);
+
                 results.push(GrabbedLink {
                     url: expanded,
                     guessed_filename,
                     category,
                     likely_downloadable,
+                    is_optional,
+                    part_number,
                 });
             }
         }
     }
 
     results
+}
+
+/// Extracts links AND computes package-level grouping metadata (suggested subfolder name,
+/// core vs optional counts) for multi-part batch downloads.
+#[must_use]
+pub fn extract_grabbed_batch(raw_input: &str) -> GrabbedBatch {
+    let links = extract_grabbed_links(raw_input);
+    let suggested_package = suggest_package_name(&links);
+    let core_count = links
+        .iter()
+        .filter(|l| l.likely_downloadable && !l.is_optional)
+        .count();
+    let optional_count = links
+        .iter()
+        .filter(|l| l.likely_downloadable && l.is_optional)
+        .count();
+    GrabbedBatch {
+        links,
+        suggested_package,
+        core_count,
+        optional_count,
+    }
+}
+
+/// Suggests a clean folder name for a multi-part batch (e.g., `Crimson_Desert_Enhanced`).
+#[must_use]
+pub fn suggest_package_name(links: &[GrabbedLink]) -> Option<String> {
+    let names: Vec<&str> = links
+        .iter()
+        .filter(|l| l.likely_downloadable && !l.is_optional)
+        .map(|l| l.guessed_filename.as_str())
+        .collect();
+
+    if names.len() < 2 {
+        return None;
+    }
+
+    let first = names[0];
+    let mut prefix_len = first.len();
+    for other in &names[1..] {
+        prefix_len = first
+            .char_indices()
+            .zip(other.chars())
+            .take_while(|((_, a), b)| a == b)
+            .last()
+            .map_or(0, |((idx, ch), _)| idx + ch.len_utf8())
+            .min(prefix_len);
+    }
+
+    let raw_prefix = &first[..prefix_len];
+    // Trim common release/part separators like `--`, `_--_`, `.part`, trailing underscores/dashes
+    let mut cleaned = raw_prefix.split("--").next().unwrap_or(raw_prefix);
+    if let Some(before_part) = cleaned.to_ascii_lowercase().find(".part") {
+        cleaned = &cleaned[..before_part];
+    }
+    let trimmed = cleaned.trim_matches(|c: char| matches!(c, '_' | '-' | '.' | ' '));
+    if trimmed.len() < 3 {
+        return None;
+    }
+
+    let safe = sanitize_filename(trimmed);
+    if safe.len() < 3 || safe == "download.bin" {
+        None
+    } else {
+        Some(safe)
+    }
 }
 
 /// Convenience helper returning only the deduplicated URL strings.
@@ -207,13 +312,16 @@ pub fn extract_and_expand_urls(raw_text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Concurrently probes up to `max_concurrency` candidate URLs to verify reachability,
-/// actual filenames, file sizes, and multi-segment support before queuing downloads.
+/// Concurrently probes (and optionally resolves file-hoster landing pages for) up to
+/// `max_concurrency` candidate URLs to verify reachability, true filenames, file sizes,
+/// and multi-segment range capability before queuing downloads.
+#[allow(clippy::too_many_lines)]
 pub async fn verify_batch_urls(
     client: &Client,
     urls: &[String],
     headers: &BTreeMap<String, String>,
     max_concurrency: usize,
+    resolve_hosters: bool,
 ) -> Vec<VerifiedLink> {
     let sem = std::sync::Arc::new(Semaphore::new(max_concurrency.max(1)));
     let mut set = JoinSet::new();
@@ -226,47 +334,141 @@ pub async fn verify_batch_urls(
 
         set.spawn(async move {
             let _permit = sem_ref.acquire_owned().await.ok();
-            let probed =
-                tokio::time::timeout(Duration::from_secs(12), probe_url(&cli, &u, &hdrs)).await;
+            let frag_guess = extract_fragment_filename(&u);
 
-            let verified = match probed {
-                Ok(Ok(meta)) => {
-                    let cat = FileCategory::from_filename(&meta.filename);
-                    VerifiedLink {
-                        url: u,
-                        online: true,
-                        filename: meta.filename,
-                        content_length: meta.content_length,
-                        supports_range: meta.supports_range,
-                        content_type: meta.content_type,
-                        category: cat,
-                        error: None,
+            let verified = if resolve_hosters {
+                match tokio::time::timeout(
+                    Duration::from_secs(18),
+                    resolve_direct_download(&cli, &u, &hdrs),
+                )
+                .await
+                {
+                    Ok(Ok(resolved)) => {
+                        let cat = FileCategory::from_filename(&resolved.metadata.filename);
+                        VerifiedLink {
+                            url: u,
+                            online: true,
+                            filename: resolved.metadata.filename,
+                            content_length: resolved.metadata.content_length,
+                            supports_range: resolved.metadata.supports_range,
+                            content_type: resolved.metadata.content_type,
+                            category: cat,
+                            resolved_url: if resolved.was_resolved {
+                                Some(resolved.direct_url)
+                            } else {
+                                None
+                            },
+                            was_resolved: resolved.was_resolved,
+                            needs_browser: false,
+                            error: None,
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let msg = err.to_string();
+                        let needs_browser = msg.to_ascii_lowercase().contains("captcha")
+                            || msg.to_ascii_lowercase().contains("browser verification");
+                        let guess =
+                            frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
+                        VerifiedLink {
+                            url: u,
+                            online: false,
+                            category: FileCategory::from_filename(&guess),
+                            filename: guess,
+                            content_length: None,
+                            supports_range: false,
+                            content_type: None,
+                            resolved_url: None,
+                            was_resolved: false,
+                            needs_browser,
+                            error: Some(msg),
+                        }
+                    }
+                    Err(_) => {
+                        let guess =
+                            frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
+                        VerifiedLink {
+                            url: u,
+                            online: false,
+                            category: FileCategory::from_filename(&guess),
+                            filename: guess,
+                            content_length: None,
+                            supports_range: false,
+                            content_type: None,
+                            resolved_url: None,
+                            was_resolved: false,
+                            needs_browser: false,
+                            error: Some("verification timed out (18s)".to_string()),
+                        }
                     }
                 }
-                Ok(Err(err)) => {
-                    let guess = ProbeMetadata::filename_from_url(&u);
-                    VerifiedLink {
-                        url: u,
-                        online: false,
-                        category: FileCategory::from_filename(&guess),
-                        filename: guess,
-                        content_length: None,
-                        supports_range: false,
-                        content_type: None,
-                        error: Some(err.to_string()),
+            } else {
+                let clean_u = u.split('#').next().unwrap_or(&u).to_string();
+                let probed =
+                    tokio::time::timeout(Duration::from_secs(12), probe_url(&cli, &clean_u, &hdrs))
+                        .await;
+
+                match probed {
+                    Ok(Ok(mut meta)) => {
+                        if let Some(frag) = frag_guess {
+                            if Path::new(&meta.filename).extension().is_none()
+                                || meta.filename == "download.bin"
+                            {
+                                meta.filename = frag;
+                            }
+                        }
+                        let is_html = is_html_content_type(meta.content_type.as_deref());
+                        let cat = FileCategory::from_filename(&meta.filename);
+                        VerifiedLink {
+                            url: u,
+                            online: !is_html,
+                            filename: meta.filename,
+                            content_length: meta.content_length,
+                            supports_range: meta.supports_range,
+                            content_type: meta.content_type,
+                            category: cat,
+                            resolved_url: None,
+                            was_resolved: false,
+                            needs_browser: false,
+                            error: if is_html {
+                                Some("HTML landing page — enable Auto-Resolve Hosters".to_string())
+                            } else {
+                                None
+                            },
+                        }
                     }
-                }
-                Err(_) => {
-                    let guess = ProbeMetadata::filename_from_url(&u);
-                    VerifiedLink {
-                        url: u,
-                        online: false,
-                        category: FileCategory::from_filename(&guess),
-                        filename: guess,
-                        content_length: None,
-                        supports_range: false,
-                        content_type: None,
-                        error: Some("verification timed out (12s)".to_string()),
+                    Ok(Err(err)) => {
+                        let guess =
+                            frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
+                        VerifiedLink {
+                            url: u,
+                            online: false,
+                            category: FileCategory::from_filename(&guess),
+                            filename: guess,
+                            content_length: None,
+                            supports_range: false,
+                            content_type: None,
+                            resolved_url: None,
+                            was_resolved: false,
+                            needs_browser: false,
+                            error: Some(err.to_string()),
+                        }
+                    }
+                    Err(_) => {
+                        let guess =
+                            frag_guess.unwrap_or_else(|| ProbeMetadata::filename_from_url(&u));
+                        VerifiedLink {
+                            url: u,
+                            online: false,
+                            category: FileCategory::from_filename(&guess),
+                            filename: guess,
+                            content_length: None,
+                            supports_range: false,
+                            content_type: None,
+                            resolved_url: None,
+                            was_resolved: false,
+                            needs_browser: false,
+                            error: Some("verification timed out (12s)".to_string()),
+                        }
                     }
                 }
             };
@@ -285,8 +487,101 @@ pub async fn verify_batch_urls(
     ordered.into_iter().map(|(_, v)| v).collect()
 }
 
+fn extract_anchor_text_map(html: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let lower = html.to_ascii_lowercase();
+    let mut pos = 0;
+
+    while let Some(rel) = lower[pos..].find("<a ") {
+        let start = pos + rel;
+        let Some(open_end_rel) = lower[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end_rel + 1;
+        let Some(close_rel) = lower[open_end..].find("</a>") else {
+            pos = open_end;
+            continue;
+        };
+        let close_start = open_end + close_rel;
+        pos = close_start + 4;
+
+        let tag_orig = &html[start..open_end];
+        let tag_lower = &lower[start..open_end];
+        if let Some(href_idx) = tag_lower.find("href=") {
+            let rest = tag_orig[href_idx + 5..].trim_start();
+            let href = if let Some(q) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let after = &rest[1..];
+                after.find(q).map(|end| after[..end].trim().to_string())
+            } else {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '>')
+                    .unwrap_or(rest.len());
+                Some(rest[..end].trim().to_string())
+            };
+            if let Some(url) = href {
+                let label = html[open_end..close_start].trim();
+                if !label.is_empty() && !label.contains('<') {
+                    map.insert(url, label.to_string());
+                }
+            }
+        }
+    }
+
+    map
+}
+
+fn filename_from_anchor_label(label: &str) -> Option<String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed.len() > 220 || trimmed.contains('/') {
+        return None;
+    }
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)?;
+    if !(2..=6).contains(&ext.len()) || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    if matches!(ext.as_str(), "html" | "htm" | "php" | "com" | "org" | "net") {
+        return None;
+    }
+    Some(sanitize_filename(trimmed))
+}
+
+fn detect_optional_file(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.contains("optional")
+        || lower.contains("selective")
+        || lower.contains("bonus")
+        || lower.contains("soundtrack")
+        || lower.contains("-vo.")
+        || lower.contains("_vo.")
+        || lower.contains("voiceover")
+        || lower.contains("langpack")
+}
+
+fn parse_part_number(filename: &str) -> Option<u32> {
+    let lower = filename.to_ascii_lowercase();
+    if let Some(idx) = lower.rfind("part") {
+        let digits: String = lower[idx + 4..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if !digits.is_empty() {
+            return digits.parse::<u32>().ok();
+        }
+    }
+    // Check numeric multi-volume extensions like `.001`, `.042`
+    if let Some(ext) = Path::new(&lower).extension().and_then(|e| e.to_str()) {
+        if ext.len() == 3 && ext.chars().all(|c| c.is_ascii_digit()) {
+            return ext.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
 fn is_likely_downloadable(url: &str, filename: &str) -> bool {
-    let ext = std::path::Path::new(filename)
+    let ext = Path::new(filename)
         .extension()
         .and_then(|e| e.to_str())
         .map_or_default(str::to_ascii_lowercase);
@@ -295,7 +590,6 @@ fn is_likely_downloadable(url: &str, filename: &str) -> bool {
         return false;
     }
     if matches!(ext.as_str(), "html" | "htm" | "php" | "asp" | "aspx") {
-        // Still allow common file-download query routes like `download.php?file=...`
         let lower = url.to_ascii_lowercase();
         return lower.contains("download") || lower.contains("file=") || lower.contains("token=");
     }
@@ -340,7 +634,7 @@ mod tests {
 
         let links = extract_grabbed_links(html);
         assert_eq!(links.len(), 5);
-        assert!(!links[0].likely_downloadable); // app.css flagged as web noise
+        assert!(!links[0].likely_downloadable);
         assert_eq!(
             links[1].url,
             "https://files.site.com/releases/app_v1.zip?id=1&token=xyz"
@@ -351,6 +645,43 @@ mod tests {
         assert_eq!(links[2].category, FileCategory::Videos);
         assert_eq!(links[3].url, "https://files.site.com/pack_01.7z");
         assert_eq!(links[4].url, "https://files.site.com/pack_02.7z");
+    }
+
+    #[test]
+    fn extracts_multipart_hoster_html_with_fragments_optional_and_package_name() {
+        let html = r#"
+            <div class="su-spoiler-content">
+            <a href="https://fuckingfast.co/l17p2ecpnu6f#Crimson_Desert_Enhanced_--_fitgirl-repacks.site_--_.part01.rar" target="_blank">Crimson_Desert_Enhanced_–_fitgirl-repacks.site_–_.part01.rar</a><br>
+            <a href="https://fuckingfast.co/sdnfqt25lrkn#Crimson_Desert_Enhanced_--_fitgirl-repacks.site_--_.part02.rar" target="_blank">Crimson_Desert_Enhanced_–_fitgirl-repacks.site_–_.part02.rar</a><br>
+            <a href="https://fuckingfast.co/gbpnrbrbtmjz#fg-optional-bonus-soundtrack.bin" target="_blank">fg-optional-bonus-soundtrack.bin</a><br>
+            <a href="https://fuckingfast.co/m1a42jtrsj49#fg-optional-japanese-vo.bin" target="_blank">fg-optional-japanese-vo.bin</a><br>
+            </div>
+        "#;
+
+        let batch = extract_grabbed_batch(html);
+        assert_eq!(batch.links.len(), 4);
+        assert_eq!(batch.core_count, 2);
+        assert_eq!(batch.optional_count, 2);
+        assert_eq!(
+            batch.suggested_package.as_deref(),
+            Some("Crimson_Desert_Enhanced")
+        );
+
+        assert_eq!(
+            batch.links[0].guessed_filename,
+            "Crimson_Desert_Enhanced_--_fitgirl-repacks.site_--_.part01.rar"
+        );
+        assert_eq!(batch.links[0].category, FileCategory::Archives);
+        assert_eq!(batch.links[0].part_number, Some(1));
+        assert!(!batch.links[0].is_optional);
+
+        assert_eq!(batch.links[1].part_number, Some(2));
+        assert!(batch.links[2].is_optional);
+        assert_eq!(
+            batch.links[2].guessed_filename,
+            "fg-optional-bonus-soundtrack.bin"
+        );
+        assert!(batch.links[3].is_optional);
     }
 
     #[test]

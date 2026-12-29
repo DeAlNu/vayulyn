@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-29
+
+### Added (JDownloader-Pro Multi-Part Hoster Batch Engine & Live Dynamic Concurrency)
+- **Modular File-Hoster Direct-Link Resolver (`vayulyn-core::resolver`):** Automatically detects HTML download landing pages (`text/html`, including `window.open(".../dl/...")`, `<a download>`, MediaFire, Pixeldrain `/u/<id>`, Dropbox, GitHub `blob`, Google Drive) and resolves them to direct binary streams while preserving `Referer` and session cookies — plus explicit CAPTCHA/anti-bot and offline/deleted detection so broken HTML pages are never saved as corrupted archives.
+- **Smart Multi-Part HTML Package Analyzer (`vayulyn-core::batch`):** Extracts human-readable filenames from URL `#fragment` tags (e.g., `https://host/id#Archive.part01.rar`) and `<a>` anchor labels, parses part numbers (`.part01`..`.part42`), separates **Core Parts** from **Optional / Bonus / Voiceover** files, and auto-suggests a clean **Package Subfolder** name.
+- **Live Dynamic Concurrency Gate (`ConcurrencyGate` in `engine.rs`):** Changing **Max Concurrent Downloads (`1` – `16`)** in the Top Toolbar, Batch Modal, or Settings now takes effect **immediately at runtime** without restarting — and supports instant cancellation of queued items.
+- **Instant Lazy Batch Queueing + Just-In-Time Resolution + Auto-Refresh:** Queueing 50+ multi-part links persists instantly (`queue_download_lazy`) with zero UI freeze, resolves fresh short-lived hoster tokens Just-In-Time right when each item's slot starts, automatically re-resolves once if a token expires (`403`/`410`) mid-download, and supports **Duplicate Policy** (`Skip Existing` / `Auto-Rename` / `Overwrite`).
+- **Complete Batch LinkGrabber Pro Controls (`AddDownloadModal.tsx`, `App.tsx`):** Added Package Subfolder, live Max Concurrent Downloads, Connections/File, Per-File Speed Cap, Duplicate Policy, Auto-Resolve Hoster toggle, Core vs Optional quick filters, filename search, Part Range picker (`1..20`), and live `Max: N` selector in the top toolbar.
+
 ## [0.8.0] - 2026-12-08
 
 ### Redesigned (Calm White-Dominant Precision Utility UI/UX — Zero AI-Slop Aesthetics)

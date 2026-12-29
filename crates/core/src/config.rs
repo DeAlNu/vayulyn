@@ -24,6 +24,19 @@ impl std::fmt::Display for ChecksumAlgorithm {
     }
 }
 
+/// Behavior when a target destination file already exists on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicatePolicy {
+    /// Keep both files by appending ` (1)`, ` (2)`, etc.
+    #[default]
+    Rename,
+    /// Skip downloading if a matching file already exists at the destination.
+    Skip,
+    /// Replace the existing destination file upon completion.
+    Overwrite,
+}
+
 /// Expected file integrity digest supplied by the caller or mirror metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedChecksum {

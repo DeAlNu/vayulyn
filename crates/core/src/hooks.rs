@@ -40,7 +40,8 @@ impl FileCategory {
         match ext.as_str() {
             "mp4" | "mkv" | "webm" | "mov" | "avi" | "ts" | "m4v" | "flv" => Self::Videos,
             "mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac" | "opus" => Self::Audio,
-            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" => Self::Archives,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "bz2" | "xz" | "zst" | "bin" | "r00" | "r01"
+            | "001" => Self::Archives,
             "exe" | "msi" | "apk" | "appimage" | "deb" | "rpm" | "iso" | "dmg" => Self::Programs,
             "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "epub" | "txt" | "md"
             | "csv" => Self::Documents,

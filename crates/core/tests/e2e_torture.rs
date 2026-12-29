@@ -719,3 +719,154 @@ async fn e2e_multi_mirror_failover_selects_healthy_mirror_and_matches_sha256() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn e2e_hoster_landing_page_batch_resolves_and_respects_dynamic_concurrency() {
+    let payload: Vec<u8> = (0..(192 * 1024))
+        .map(|i| u8::try_from((i * 17 + 5) % 251).expect("u8"))
+        .collect();
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    let expected_sha = hex::encode(hasher.finalize());
+    let shared_payload = Arc::new(payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind hoster mock");
+    let addr = listener.local_addr().expect("addr");
+    let base = format!("http://{addr}");
+    let base_srv = base.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let data = Arc::clone(&shared_payload);
+            let host_base = base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+
+                if path.starts_with("/dl/") {
+                    let total = data.len();
+                    let range_hdr = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .and_then(|l| l.split_once(':').map(|(_, v)| v.trim().to_string()));
+                    if let Some(rh) = range_hdr {
+                        if let Some(spec) = rh.strip_prefix("bytes=") {
+                            if let Some((s_str, e_str)) = spec.split_once('-') {
+                                let start: usize = s_str.parse().unwrap_or(0);
+                                let end: usize = e_str.parse().unwrap_or(total - 1).min(total - 1);
+                                let slice = &data[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = socket.write_all(hdr.as_bytes()).await;
+                                if method != "HEAD" {
+                                    let _ = socket.write_all(slice).await;
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(&data).await;
+                    }
+                } else {
+                    let id = path.trim_start_matches('/');
+                    let html = format!(
+                        "<html><body><script>window.open(\"{host_base}/dl/{id}\", \"_self\");</script></body></html>"
+                    );
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    let _ = socket.write_all(hdr.as_bytes()).await;
+                    if method != "HEAD" {
+                        let _ = socket.write_all(html.as_bytes()).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let (dir, mut cfg) = temp_workspace("hoster_batch");
+    cfg.max_concurrent_downloads = 1;
+    let engine = DownloadEngine::new(cfg).expect("init engine");
+    engine.set_max_concurrent_downloads(2);
+    assert_eq!(engine.max_concurrent_downloads(), 2);
+
+    let urls = vec![
+        format!("{base}/abc01#GamePack.part01.rar"),
+        format!("{base}/abc02#GamePack.part02.rar"),
+    ];
+
+    let verified = vayulyn_core::batch::verify_batch_urls(
+        engine.http_client(),
+        &urls,
+        &std::collections::BTreeMap::new(),
+        4,
+        true,
+    )
+    .await;
+    assert_eq!(verified.len(), 2);
+    assert!(verified
+        .iter()
+        .all(|v| v.online && v.was_resolved && v.supports_range));
+    assert_eq!(verified[0].filename, "GamePack.part01.rar");
+    assert_eq!(verified[1].filename, "GamePack.part02.rar");
+
+    let mut handles = Vec::new();
+    for u in &urls {
+        let rec = engine
+            .queue_download_lazy(
+                DownloadRequest::new(u),
+                None,
+                true,
+                vayulyn_core::DuplicatePolicy::Skip,
+            )
+            .await
+            .expect("queue lazy");
+        let eng = engine.clone();
+        let id = rec.id.clone();
+        handles.push(tokio::spawn(async move { eng.start_and_wait(&id).await }));
+    }
+
+    for h in handles {
+        let done = h.await.expect("join").expect("download ok");
+        assert_eq!(done.status, DownloadStatus::Completed);
+        let sha = compute_file_checksum(&done.final_path, ChecksumAlgorithm::Sha256)
+            .await
+            .expect("sha256");
+        assert_eq!(sha, expected_sha);
+    }
+
+    // Re-queueing part01 with DuplicatePolicy::Skip must immediately complete without re-downloading.
+    let skipped = engine
+        .queue_download_lazy(
+            DownloadRequest::new(&urls[0]),
+            Some(192 * 1024),
+            true,
+            vayulyn_core::DuplicatePolicy::Skip,
+        )
+        .await
+        .expect("queue skip");
+    assert_eq!(skipped.status, DownloadStatus::Completed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

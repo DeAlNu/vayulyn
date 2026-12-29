@@ -2,10 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AddDownloadPayload,
+  BatchQueuePayload,
   DownloadEvent,
   DownloadRecord,
   EngineInfo,
   EngineSettingsPayload,
+  GrabbedBatch,
   GrabbedLink,
   LogEntry,
   MediaExtractInfo,
@@ -28,8 +30,20 @@ export const api = {
     invoke<string[]>("expand_batch_urls", { rawText }),
   extractGrabbedLinks: (rawText: string) =>
     invoke<GrabbedLink[]>("extract_grabbed_links", { rawText }),
-  verifyBatchUrls: (urls: string[], headers: Record<string, string> = {}) =>
-    invoke<VerifiedLink[]>("verify_batch_urls", { urls, headers }),
+  extractGrabbedBatch: (rawText: string) =>
+    invoke<GrabbedBatch>("extract_grabbed_batch", { rawText }),
+  verifyBatchUrls: (
+    urls: string[],
+    headers: Record<string, string> = {},
+    resolveHosters = true
+  ) =>
+    invoke<VerifiedLink[]>("verify_batch_urls", {
+      urls,
+      headers,
+      resolveHosters,
+    }),
+  addBatchDownloadsPro: (payload: BatchQueuePayload) =>
+    invoke<DownloadRecord[]>("add_batch_downloads_pro", { payload }),
   addBatchDownloads: (
     urls: string[],
     saveDir: string | undefined,
@@ -60,6 +74,8 @@ export const api = {
     invoke<void>("delete_download", { downloadId, deleteFiles }),
   setGlobalSpeedLimit: (limitBps: number | null) =>
     invoke<void>("set_global_speed_limit", { limitBps }),
+  setMaxConcurrentDownloads: (maxConcurrent: number) =>
+    invoke<EngineInfo>("set_max_concurrent_downloads", { maxConcurrent }),
   setAutomationFlags: (
     autoSort: boolean,
     autoExtractZip: boolean,

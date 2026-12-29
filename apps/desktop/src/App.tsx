@@ -610,6 +610,12 @@ export default function App() {
     return optimal;
   };
 
+  const handleChangeLiveMaxConcurrent = async (next: number) => {
+    const updated = await api.setMaxConcurrentDownloads(next);
+    setEngineInfo(updated);
+    notify(`Live Max Concurrent Downloads set to ${updated.max_concurrent_downloads}.`);
+  };
+
   const handlePauseAll = async () => {
     const active = downloads.filter((d) =>
       ["downloading", "queued", "probing"].includes(d.status)
@@ -881,6 +887,21 @@ export default function App() {
               <option value="name">Sort: Name</option>
               <option value="size">Sort: Size</option>
               <option value="progress">Sort: Progress</option>
+            </select>
+
+            <select
+              value={engineInfo?.max_concurrent_downloads ?? 3}
+              onChange={(e) =>
+                void handleChangeLiveMaxConcurrent(Number(e.target.value))
+              }
+              className="tabular-nums hidden rounded-md border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-xs text-[var(--text-secondary)] outline-none focus:border-[var(--accent)] md:block"
+              title="Live Max Concurrent Active Downloads (updates queue immediately)"
+            >
+              {[1, 2, 3, 4, 5, 6, 8, 10, 12, 16].map((n) => (
+                <option key={n} value={n}>
+                  Max: {n}
+                </option>
+              ))}
             </select>
 
             <div className="hidden h-4 w-px bg-[var(--border)] sm:block" />
@@ -1687,6 +1708,7 @@ export default function App() {
           locale={locale}
           defaultDir={engineInfo?.default_download_dir ?? ""}
           defaultConnections={engineInfo?.default_max_connections ?? 8}
+          defaultMaxConcurrent={engineInfo?.max_concurrent_downloads ?? 3}
           initialTab={addInitialTab}
           initialUrl={addInitialUrl}
           initialFilename={addInitialFilename}
@@ -1696,6 +1718,11 @@ export default function App() {
           autoProbe={addAutoProbe}
           onClose={() => setShowAdd(false)}
           onSubmit={handleAdd}
+          onMaxConcurrentUpdated={(maxC) =>
+            setEngineInfo((prev) =>
+              prev ? { ...prev, max_concurrent_downloads: maxC } : prev
+            )
+          }
           onNotify={notify}
         />
       )}

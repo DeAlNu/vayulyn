@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,15 +12,16 @@ use futures_util::StreamExt;
 use reqwest::header::{HeaderValue, RANGE, RETRY_AFTER};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch, Mutex, Semaphore};
+use tokio::sync::{broadcast, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::checksum::verify_file_checksum;
-use crate::config::{DownloadRequest, EngineConfig};
+use crate::config::{DownloadRequest, DuplicatePolicy, EngineConfig};
 use crate::error::{Result, VayulynError};
 use crate::io::{finalize_part_file, part_file_path, PartFileWriter};
 use crate::probe::{build_header_map, probe_url, ProbeMetadata};
+use crate::resolver::{extract_fragment_filename, is_html_content_type, resolve_direct_download};
 use crate::sanitizer::sanitize_filename;
 use crate::segment::{Segment, SegmentPlanner};
 use crate::store::{DownloadRecord, DownloadStatus, StateStore};
@@ -74,6 +75,83 @@ enum ControlSignal {
     Cancel,
 }
 
+/// Live-adjustable async concurrency limiter supporting instant runtime resizing
+/// and cooperative cancellation while waiting in the queue.
+struct ConcurrencyGate {
+    max_limit: AtomicUsize,
+    active: std::sync::Mutex<usize>,
+    notify: Notify,
+}
+
+struct ConcurrencyPermit {
+    gate: Arc<ConcurrencyGate>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.gate.active.lock() {
+            *active = active.saturating_sub(1);
+        }
+        self.gate.notify.notify_waiters();
+    }
+}
+
+impl ConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            max_limit: AtomicUsize::new(limit.clamp(1, 16)),
+            active: std::sync::Mutex::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        self.max_limit.store(limit.clamp(1, 16), Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn limit(&self) -> usize {
+        self.max_limit.load(Ordering::SeqCst)
+    }
+
+    async fn acquire(
+        self: &Arc<Self>,
+        ctrl_rx: &mut watch::Receiver<ControlSignal>,
+    ) -> Result<ConcurrencyPermit> {
+        loop {
+            match *ctrl_rx.borrow() {
+                ControlSignal::Pause => return Err(VayulynError::Paused),
+                ControlSignal::Cancel => return Err(VayulynError::Cancelled),
+                ControlSignal::Run => {}
+            }
+
+            let acquired = self.active.lock().is_ok_and(|mut active| {
+                if *active < self.max_limit.load(Ordering::SeqCst) {
+                    *active += 1;
+                    true
+                } else {
+                    false
+                }
+            });
+            if acquired {
+                return Ok(ConcurrencyPermit {
+                    gate: Arc::clone(self),
+                });
+            }
+
+            let notified = self.notify.notified();
+            tokio::select! {
+                () = notified => {}
+                changed = ctrl_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(VayulynError::Cancelled);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Core orchestrator managing download lifecycles, concurrency, persistence, and events.
 #[derive(Clone)]
 pub struct DownloadEngine {
@@ -81,7 +159,8 @@ pub struct DownloadEngine {
     client: Client,
     store: StateStore,
     global_limiter: Arc<SpeedLimiter>,
-    queue_semaphore: Arc<Semaphore>,
+    concurrency_gate: Arc<ConcurrencyGate>,
+    duplicate_policies: Arc<Mutex<HashMap<String, DuplicatePolicy>>>,
     controls: Arc<Mutex<HashMap<String, watch::Sender<ControlSignal>>>>,
     events_tx: broadcast::Sender<DownloadEvent>,
 }
@@ -110,7 +189,7 @@ impl DownloadEngine {
         let _ = store.recover_interrupted()?;
 
         let global_limiter = Arc::new(SpeedLimiter::new(config.global_speed_limit_bps));
-        let queue_semaphore = Arc::new(Semaphore::new(config.max_concurrent_downloads.max(1)));
+        let concurrency_gate = Arc::new(ConcurrencyGate::new(config.max_concurrent_downloads));
         let (events_tx, _) = broadcast::channel(512);
 
         Ok(Self {
@@ -118,7 +197,8 @@ impl DownloadEngine {
             client,
             store,
             global_limiter,
-            queue_semaphore,
+            concurrency_gate,
+            duplicate_policies: Arc::new(Mutex::new(HashMap::new())),
             controls: Arc::new(Mutex::new(HashMap::new())),
             events_tx,
         })
@@ -147,6 +227,17 @@ impl DownloadEngine {
         self.global_limiter.set_limit(limit_bps);
     }
 
+    /// Updates the maximum number of concurrent active downloads immediately at runtime (`1..=16`).
+    pub fn set_max_concurrent_downloads(&self, limit: usize) {
+        self.concurrency_gate.set_limit(limit);
+    }
+
+    /// Returns the current live maximum concurrent downloads limit.
+    #[must_use]
+    pub fn max_concurrent_downloads(&self) -> usize {
+        self.concurrency_gate.limit()
+    }
+
     /// Probes a URL without adding it to the download queue.
     pub async fn probe(
         &self,
@@ -171,9 +262,11 @@ impl DownloadEngine {
         self.store.load_segments(download_id)
     }
 
-    /// Probes the URL, persists a new download record, and returns it (status `Queued`).
+    /// Probes (and resolves if a file-hoster landing page) the URL, persists a new download record,
+    /// and returns it (status `Queued`).
     pub async fn add_download(&self, req: DownloadRequest) -> Result<DownloadRecord> {
-        let meta = probe_url(&self.client, &req.url, &req.headers).await?;
+        let resolved = resolve_direct_download(&self.client, &req.url, &req.headers).await?;
+        let meta = resolved.metadata;
         let id = Uuid::new_v4().to_string();
         let save_dir = req
             .save_dir
@@ -181,17 +274,26 @@ impl DownloadEngine {
         let filename = req
             .filename
             .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .map(sanitize_filename)
             .unwrap_or(meta.filename);
         let part_path = part_file_path(&save_dir, &filename, &id);
         let final_path = save_dir.join(&filename);
         let now = Utc::now();
 
+        let mut merged_headers = req.headers;
+        for (k, v) in resolved.extra_headers {
+            merged_headers.entry(k).or_insert(v);
+        }
+        let referrer_page_url = req
+            .referrer_page_url
+            .or_else(|| resolved.was_resolved.then(|| req.url.clone()));
+
         let rec = DownloadRecord {
             id: id.clone(),
             url: req.url,
-            final_url: meta.final_url,
-            referrer_page_url: req.referrer_page_url,
+            final_url: resolved.direct_url,
+            referrer_page_url,
             save_dir,
             filename,
             part_path,
@@ -203,6 +305,81 @@ impl DownloadEngine {
             last_modified: meta.last_modified,
             content_type: meta.content_type,
             status: DownloadStatus::Queued,
+            error_message: None,
+            headers: merged_headers,
+            max_connections: req
+                .max_connections
+                .unwrap_or(self.config.default_max_connections)
+                .max(1),
+            speed_limit_bps: req.speed_limit_bps,
+            expected_checksum: req.expected_checksum,
+            verified_checksum: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.store.upsert_download(&rec)?;
+        let _ = self.events_tx.send(DownloadEvent::Added {
+            record: Box::new(rec.clone()),
+        });
+        Ok(rec)
+    }
+
+    /// Instantly queues a download into SQLite without blocking on network probing.
+    ///
+    /// Designed for large multi-part batches (e.g., 50+ hoster links): items appear in the UI
+    /// immediately as `Queued`, and each item resolves its fresh direct link Just-In-Time right
+    /// when its concurrency slot opens.
+    pub async fn queue_download_lazy(
+        &self,
+        req: DownloadRequest,
+        known_size: Option<u64>,
+        supports_range: bool,
+        duplicate_policy: DuplicatePolicy,
+    ) -> Result<DownloadRecord> {
+        let id = Uuid::new_v4().to_string();
+        let save_dir = req
+            .save_dir
+            .unwrap_or_else(|| self.config.default_download_dir.clone());
+        let filename = req
+            .filename
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(sanitize_filename)
+            .or_else(|| extract_fragment_filename(&req.url))
+            .unwrap_or_else(|| ProbeMetadata::filename_from_url(&req.url));
+        let part_path = part_file_path(&save_dir, &filename, &id);
+        let final_path = save_dir.join(&filename);
+        let now = Utc::now();
+
+        let already_complete = duplicate_policy == DuplicatePolicy::Skip
+            && std::fs::metadata(&final_path).is_ok_and(|m| {
+                m.is_file() && m.len() > 0 && known_size.is_none_or(|expected| m.len() == expected)
+            });
+
+        let (status, downloaded_bytes, total_size) = if already_complete {
+            let disk_len = std::fs::metadata(&final_path).map_or(0, |m| m.len());
+            (DownloadStatus::Completed, disk_len, Some(disk_len))
+        } else {
+            (DownloadStatus::Queued, 0, known_size)
+        };
+
+        let rec = DownloadRecord {
+            id: id.clone(),
+            url: req.url,
+            final_url: String::new(),
+            referrer_page_url: req.referrer_page_url,
+            save_dir,
+            filename,
+            part_path,
+            final_path,
+            total_size,
+            downloaded_bytes,
+            supports_range,
+            etag: None,
+            last_modified: None,
+            content_type: None,
+            status,
             error_message: None,
             headers: req.headers,
             max_connections: req
@@ -217,6 +394,10 @@ impl DownloadEngine {
         };
 
         self.store.upsert_download(&rec)?;
+        if duplicate_policy != DuplicatePolicy::Rename {
+            let mut policies = self.duplicate_policies.lock().await;
+            policies.insert(id.clone(), duplicate_policy);
+        }
         let _ = self.events_tx.send(DownloadEvent::Added {
             record: Box::new(rec.clone()),
         });
@@ -253,7 +434,7 @@ impl DownloadEngine {
             return Ok(rec);
         }
 
-        let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+        let (ctrl_tx, mut ctrl_rx) = watch::channel(ControlSignal::Run);
         {
             let mut map = self.controls.lock().await;
             if map.contains_key(download_id) {
@@ -262,17 +443,32 @@ impl DownloadEngine {
             map.insert(download_id.to_string(), ctrl_tx);
         }
 
-        let _permit = self
-            .queue_semaphore
-            .acquire()
-            .await
-            .map_err(|_| VayulynError::Cancelled)?;
+        let permit_res = self.concurrency_gate.acquire(&mut ctrl_rx).await;
+        let _permit = match permit_res {
+            Ok(p) => p,
+            Err(err) => {
+                let mut map = self.controls.lock().await;
+                map.remove(download_id);
+                if matches!(err, VayulynError::Paused) {
+                    rec.status = DownloadStatus::Paused;
+                    rec.error_message = None;
+                    rec.updated_at = Utc::now();
+                    let _ = self.store.upsert_download(&rec);
+                    self.emit_state(&rec);
+                }
+                return Err(err);
+            }
+        };
 
         let outcome = self.execute_download(&mut rec, ctrl_rx).await;
 
         {
             let mut map = self.controls.lock().await;
             map.remove(download_id);
+        }
+        {
+            let mut policies = self.duplicate_policies.lock().await;
+            policies.remove(download_id);
         }
 
         match outcome {
@@ -359,25 +555,93 @@ impl DownloadEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn execute_download(
         &self,
         rec: &mut DownloadRecord,
         ctrl_rx: watch::Receiver<ControlSignal>,
     ) -> Result<()> {
-        // Re-validate metadata before resuming partially downloaded files.
+        let dup_policy = {
+            let policies = self.duplicate_policies.lock().await;
+            policies.get(&rec.id).copied().unwrap_or_default()
+        };
+
+        // Re-validate metadata before resuming partially downloaded files, OR perform
+        // Just-In-Time direct link resolution for lazy-queued / file-hoster landing URLs.
         let saved_segments = self.store.load_segments(&rec.id)?;
         let is_resuming = !saved_segments.is_empty() && rec.part_path.exists();
+        let needs_jit_resolve = !is_resuming
+            && (rec.final_url.is_empty()
+                || rec.total_size.is_none()
+                || is_html_content_type(rec.content_type.as_deref())
+                || rec.url.contains('#'));
 
-        if is_resuming {
+        if needs_jit_resolve {
             rec.status = DownloadStatus::Probing;
             rec.error_message = None;
             rec.updated_at = Utc::now();
             self.store.upsert_download(rec)?;
             self.emit_state(rec);
 
-            let fresh = probe_url(&self.client, &rec.url, &rec.headers).await?;
-            validate_resume_consistency(rec, &fresh)?;
-            rec.final_url = fresh.final_url;
+            let resolved = resolve_direct_download(&self.client, &rec.url, &rec.headers).await?;
+            rec.final_url = resolved.direct_url;
+            rec.total_size = resolved.metadata.content_length;
+            rec.supports_range = resolved.metadata.supports_range;
+            rec.etag = resolved.metadata.etag;
+            rec.last_modified = resolved.metadata.last_modified;
+            rec.content_type = resolved.metadata.content_type;
+            if resolved.was_resolved && rec.referrer_page_url.is_none() {
+                rec.referrer_page_url = Some(rec.url.clone());
+            }
+            for (k, v) in resolved.extra_headers {
+                rec.headers.entry(k).or_insert(v);
+            }
+
+            // Keep an explicit/fragment filename if present; otherwise adopt server's resolved filename.
+            let current_has_ext = std::path::Path::new(&rec.filename).extension().is_some();
+            if !current_has_ext || rec.filename == "download.bin" {
+                rec.filename = sanitize_filename(&resolved.metadata.filename);
+                rec.final_path = rec.save_dir.join(&rec.filename);
+            }
+
+            // If DuplicatePolicy::Skip and the destination file already matches the verified byte length,
+            // complete cleanly without re-downloading.
+            if dup_policy == DuplicatePolicy::Skip {
+                if let Ok(meta) = std::fs::metadata(&rec.final_path) {
+                    if meta.is_file()
+                        && meta.len() > 0
+                        && rec.total_size.is_none_or(|sz| meta.len() == sz)
+                    {
+                        rec.downloaded_bytes = meta.len();
+                        rec.total_size = Some(meta.len());
+                        rec.status = DownloadStatus::Completed;
+                        rec.error_message = None;
+                        rec.updated_at = Utc::now();
+                        self.store.upsert_download(rec)?;
+                        let _ = self.events_tx.send(DownloadEvent::Completed {
+                            download_id: rec.id.clone(),
+                            final_path: rec.final_path.clone(),
+                            verified_checksum: None,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+
+            self.store.upsert_download(rec)?;
+        } else if is_resuming {
+            rec.status = DownloadStatus::Probing;
+            rec.error_message = None;
+            rec.updated_at = Utc::now();
+            self.store.upsert_download(rec)?;
+            self.emit_state(rec);
+
+            let resolved = resolve_direct_download(&self.client, &rec.url, &rec.headers).await?;
+            validate_resume_consistency(rec, &resolved.metadata)?;
+            rec.final_url = resolved.direct_url;
+            for (k, v) in resolved.extra_headers {
+                rec.headers.entry(k).or_insert(v);
+            }
         }
 
         rec.status = DownloadStatus::Downloading;
@@ -388,24 +652,60 @@ impl DownloadEngine {
 
         let per_dl_limiter = Arc::new(SpeedLimiter::new(rec.speed_limit_bps));
 
-        // Choose Segmented Dynamic Bisection vs Graceful Single-Stream Fallback.
-        if rec.supports_range {
-            if let Some(total_size) = rec.total_size.filter(|&s| s > 0) {
-                self.run_segmented_download(
-                    rec,
-                    total_size,
-                    saved_segments,
-                    per_dl_limiter,
-                    ctrl_rx,
-                )
-                .await?;
+        // Execute transfer; if a temporary resolved hoster token expires mid-transfer (403/410),
+        // automatically re-resolve a fresh direct URL from the landing page once and resume cleanly!
+        for attempt in 0..2 {
+            let current_segments = if attempt == 0 {
+                saved_segments.clone()
             } else {
-                self.run_single_stream_download(rec, per_dl_limiter, ctrl_rx)
-                    .await?;
+                self.store.load_segments(&rec.id)?
+            };
+
+            let transfer_res = if rec.supports_range {
+                if let Some(total_size) = rec.total_size.filter(|&s| s > 0) {
+                    self.run_segmented_download(
+                        rec,
+                        total_size,
+                        current_segments,
+                        Arc::clone(&per_dl_limiter),
+                        ctrl_rx.clone(),
+                    )
+                    .await
+                } else {
+                    self.run_single_stream_download(
+                        rec,
+                        Arc::clone(&per_dl_limiter),
+                        ctrl_rx.clone(),
+                    )
+                    .await
+                }
+            } else {
+                self.run_single_stream_download(rec, Arc::clone(&per_dl_limiter), ctrl_rx.clone())
+                    .await
+            };
+
+            match transfer_res {
+                Ok(()) => break,
+                Err(VayulynError::LinkExpired { .. })
+                    if attempt == 0 && (rec.url != rec.final_url || rec.url.contains('#')) =>
+                {
+                    if let Ok(fresh) =
+                        resolve_direct_download(&self.client, &rec.url, &rec.headers).await
+                    {
+                        rec.final_url = fresh.direct_url;
+                        for (k, v) in fresh.extra_headers {
+                            rec.headers.insert(k, v);
+                        }
+                        self.store.upsert_download(rec)?;
+                        continue;
+                    }
+                    return Err(VayulynError::LinkExpired {
+                        status: 403,
+                        url: rec.final_url.clone(),
+                    });
+                }
+                Err(err) => return Err(err),
             }
-        } else {
-            self.run_single_stream_download(rec, per_dl_limiter, ctrl_rx)
-                .await?;
         }
 
         // Verify optional checksum before atomic finalization.
@@ -417,6 +717,10 @@ impl DownloadEngine {
 
             let verified = verify_file_checksum(&rec.part_path, &expected).await?;
             rec.verified_checksum = Some(verified);
+        }
+
+        if dup_policy == DuplicatePolicy::Overwrite && rec.final_path.exists() {
+            let _ = std::fs::remove_file(&rec.final_path);
         }
 
         // Atomically rename `.vayulyn.part` -> final destination path.
