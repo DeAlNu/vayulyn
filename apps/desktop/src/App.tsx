@@ -245,9 +245,12 @@ export default function App() {
       const mm = String(now.getMinutes()).padStart(2, "0");
       if (`${hh}:${mm}` === scheduledTime) {
         setScheduledTime("");
-        void api.startAllQueued().then((count) => {
-          notify(`Scheduler triggered: started ${count} queued download(s).`);
-        });
+        void api
+          .startAllQueued()
+          .then((count) => {
+            notify(`Scheduler triggered: started ${count} queued download(s).`);
+          })
+          .catch((err) => notify(`Scheduler resume failed: ${String(err)}`));
       }
     }, 15_000);
     return () => clearInterval(timer);
@@ -1008,7 +1011,11 @@ export default function App() {
   const handleStartAll = async () => {
     try {
       const started = await api.startAllQueued();
-      if (started > 0) notify(`Resumed ${started} download(s).`);
+      if (started > 0) {
+        notify(`Resumed ${started} download(s).`);
+      } else {
+        notify("No queued or paused downloads to resume.");
+      }
     } catch (err) {
       notify(`Resume all failed: ${String(err)}`);
     }
@@ -1526,6 +1533,7 @@ export default function App() {
                   void api
                     .resumeDownloadsBulk(Array.from(selectedIds))
                     .then((n) => notify(`Resumed ${n} selected item(s).`))
+                    .catch((err) => notify(`Resume failed: ${String(err)}`))
                 }
                 className="rounded border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
               >
@@ -1822,7 +1830,13 @@ export default function App() {
                               </>
                             ) : (
                               <RowIconBtn
-                                onClick={() => void api.resumeDownload(dl.id)}
+                                onClick={() =>
+                                  void api
+                                    .resumeDownload(dl.id)
+                                    .catch((err) =>
+                                      notify(`Resume failed: ${String(err)}`)
+                                    )
+                                }
                                 title={t.actions.resume}
                               >
                                 <Play className="h-3.5 w-3.5" />
@@ -2267,7 +2281,13 @@ export default function App() {
                                           <button
                                             type="button"
                                             onClick={() =>
-                                              void api.resumeDownload(selected.id)
+                                              void api
+                                                .resumeDownload(selected.id)
+                                                .catch((err) =>
+                                                  notify(
+                                                    `Resume failed: ${String(err)}`
+                                                  )
+                                                )
                                             }
                                             className="rounded bg-[var(--btn-primary-bg)] px-2 py-0.5 text-[10px] font-medium text-[var(--btn-primary-fg)]"
                                           >
@@ -2580,7 +2600,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
-                void api.resumeDownload(contextMenu.record.id);
+                void api
+                  .resumeDownload(contextMenu.record.id)
+                  .catch((err) => notify(`Resume failed: ${String(err)}`));
                 setContextMenu(null);
               }}
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"

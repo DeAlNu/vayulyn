@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-29
+
+### Fixed (Resume / Start Crash Hotfix & Strict FIFO Resume Order)
+- **Eliminated Instant Crash on Play / Resume Buttons (`engine.rs`, `lib.rs`):**
+  - Root cause: release builds use `panic = "abort"`, and 5 synchronous Tauri command / tray handlers (`start_all_queued`, `resume_download`, `retry_all_failed`, `resume_downloads_bulk`, and tray `"resume_all"`) invoked `DownloadEngine::start_background()`, which called `tokio::spawn` outside a Tokio runtime context.
+  - Converted all 4 Tauri commands to `async fn`, wrapped System Tray `"resume_all"` in `tauri::async_runtime::spawn(async move { ... })`, and guarded `DownloadEngine::start_background()` with `tokio::runtime::Handle::try_current()` **before** claiming a FIFO ticket so it returns a clean error instead of ever panicking or leaking a queue ticket.
+  - Added regression test `start_background_outside_tokio_runtime_returns_error_without_panicking`.
+- **Chronological FIFO Resume Order & Clear UI Feedback (`lib.rs`, `App.tsx`):**
+  - Reversed newest-first DB ordering when resuming batches in `start_all_queued`, `retry_all_failed`, and tray `"resume_all"`, and cleared stale `auto_retry_counts` on manual resume.
+  - Added toast feedback when no queued/paused items exist and `.catch(...)` error notifications on all Resume / Scheduler UI triggers.
+
 ## [0.11.0] - 2026-12-29
 
 ### Added & Fixed (3-Tier Anti-Slop + CollectiveBrain Skills, Strict FIFO Queue, HTTP/1.1 Zero-Stall Engine, Multi-Popup Pre-Download & Dual Directories)

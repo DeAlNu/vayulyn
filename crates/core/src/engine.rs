@@ -949,12 +949,20 @@ impl DownloadEngine {
         if self.store.get_download(download_id)?.is_none() {
             return Err(VayulynError::NotFound(download_id.to_string()));
         }
+        // Acquire the active Tokio runtime handle BEFORE claiming a FIFO ticket so callers
+        // outside a Tokio context receive an error instead of panicking (especially critical
+        // under `panic = "abort"` release builds) and never leak a queue ticket.
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            VayulynError::Io(std::io::Error::other(
+                "start_background must be called from within a Tokio runtime context",
+            ))
+        })?;
         // Synchronously claim a strict FIFO ticket BEFORE spawning so `part01..part09`
         // ALWAYS execute in exact insertion order (`01,02,03 -> 04 -> 05 -> 06`).
         let ticket = self.concurrency_gate.enqueue();
         let engine = self.clone();
         let id = download_id.to_string();
-        tokio::spawn(async move {
+        handle.spawn(async move {
             let _ = engine.start_and_wait_with_ticket(&id, ticket).await;
         });
         Ok(())
@@ -2184,4 +2192,63 @@ fn backoff_duration(attempt: u32, server_hint: Option<Duration>) -> Duration {
     // Deterministic lightweight jitter based on subsecond nanos.
     let jitter_ms = u64::from(Utc::now().timestamp_subsec_millis() % 120);
     Duration::from_millis(base_ms + jitter_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_background_outside_tokio_runtime_returns_error_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("vayulyn-unit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg = EngineConfig {
+            default_download_dir: dir.clone(),
+            database_path: dir.join("state.sqlite"),
+            ..EngineConfig::default()
+        };
+        let engine = DownloadEngine::new(cfg).expect("init engine");
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+        let part_path = dir.join("sample.bin.vayulyn.part");
+        let final_path = dir.join("sample.bin");
+        let rec = DownloadRecord {
+            id: id.clone(),
+            url: "https://example.invalid/sample.bin".to_string(),
+            final_url: "https://example.invalid/sample.bin".to_string(),
+            referrer_page_url: None,
+            save_dir: dir.clone(),
+            filename: "sample.bin".to_string(),
+            part_path,
+            final_path,
+            total_size: Some(1024),
+            downloaded_bytes: 0,
+            supports_range: true,
+            etag: None,
+            last_modified: None,
+            content_type: Some("application/octet-stream".to_string()),
+            status: DownloadStatus::Queued,
+            error_message: None,
+            headers: BTreeMap::new(),
+            max_connections: 1,
+            speed_limit_bps: None,
+            expected_checksum: None,
+            verified_checksum: None,
+            created_at: now,
+            updated_at: now,
+        };
+        engine
+            .upsert_external_record(&rec)
+            .expect("insert dummy record");
+
+        let res = std::thread::spawn(move || engine.start_background(&id))
+            .join()
+            .expect("plain OS thread must not panic when calling start_background");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(res, Err(VayulynError::Io(_))),
+            "expected Err(VayulynError::Io(_)), got: {res:?}"
+        );
+    }
 }

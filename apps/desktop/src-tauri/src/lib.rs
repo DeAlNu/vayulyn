@@ -670,7 +670,7 @@ async fn pause_download(
 }
 
 #[tauri::command]
-fn resume_download(
+async fn resume_download(
     app: AppHandle,
     state: State<'_, AppState>,
     download_id: String,
@@ -716,22 +716,32 @@ fn resume_download(
 }
 
 #[tauri::command]
-fn start_all_queued(state: State<'_, AppState>) -> Result<usize, String> {
+async fn start_all_queued(state: State<'_, AppState>) -> Result<usize, String> {
     let list = state.engine.list_downloads().map_err(|e| e.to_string())?;
     let mut started = 0usize;
-    for rec in list {
+    // `list_downloads()` returns newest first; reverse so oldest queued/paused items
+    // receive FIFO tickets first (`part01 -> part02 -> part03...`).
+    for rec in list.into_iter().rev() {
         if !rec.id.starts_with("media-")
             && matches!(rec.status, DownloadStatus::Queued | DownloadStatus::Paused)
-            && state.engine.start_background(&rec.id).is_ok()
         {
-            started += 1;
+            if let Ok(mut counts) = state.auto_retry_counts.lock() {
+                counts.remove(&rec.id);
+            }
+            if state.engine.start_background(&rec.id).is_ok() {
+                started += 1;
+            }
         }
     }
+    state.logger.info(
+        "engine",
+        format!("Manual Resume All queued {started} download(s)"),
+    );
     Ok(started)
 }
 
 #[tauri::command]
-fn retry_all_failed(state: State<'_, AppState>) -> Result<usize, String> {
+async fn retry_all_failed(state: State<'_, AppState>) -> Result<usize, String> {
     let list = state.engine.list_downloads().map_err(|e| e.to_string())?;
     let mut retried = 0usize;
     if let Ok(mut counts) = state.auto_retry_counts.lock() {
@@ -741,7 +751,8 @@ fn retry_all_failed(state: State<'_, AppState>) -> Result<usize, String> {
             }
         }
     }
-    for rec in list {
+    // Reverse newest-first DB order so failed batches retry in chronological FIFO order.
+    for rec in list.into_iter().rev() {
         if !rec.id.starts_with("media-")
             && rec.status == DownloadStatus::Failed
             && state.engine.start_background(&rec.id).is_ok()
@@ -1099,12 +1110,15 @@ async fn pause_downloads_bulk(
 }
 
 #[tauri::command]
-fn resume_downloads_bulk(
+async fn resume_downloads_bulk(
     state: State<'_, AppState>,
     download_ids: Vec<String>,
 ) -> Result<usize, String> {
     let mut count = 0usize;
     for id in download_ids {
+        if let Ok(mut counts) = state.auto_retry_counts.lock() {
+            counts.remove(&id);
+        }
         if !id.starts_with("media-") && state.engine.start_background(&id).is_ok() {
             count += 1;
         }
@@ -2003,17 +2017,39 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             "resume_all" => {
-                let engine = app.state::<AppState>().engine.clone();
-                if let Ok(list) = engine.list_downloads() {
-                    for rec in list {
-                        if !rec.id.starts_with("media-")
-                            && matches!(rec.status, DownloadStatus::Queued | DownloadStatus::Paused)
-                        {
-                            let _ = engine.start_background(&rec.id);
+                let app_bg = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_bg.state::<AppState>();
+                    let engine = state.engine.clone();
+                    let mut started = 0usize;
+                    if let Ok(list) = engine.list_downloads() {
+                        for rec in list.into_iter().rev() {
+                            if !rec.id.starts_with("media-")
+                                && matches!(
+                                    rec.status,
+                                    DownloadStatus::Queued | DownloadStatus::Paused
+                                )
+                            {
+                                if let Ok(mut counts) = state.auto_retry_counts.lock() {
+                                    counts.remove(&rec.id);
+                                }
+                                if engine.start_background(&rec.id).is_ok() {
+                                    started += 1;
+                                }
+                            }
                         }
                     }
-                }
-                let _ = app.emit("vayulyn://toast", "Resumed queued downloads from System Tray.");
+                    state.logger.info(
+                        "tray",
+                        format!("System Tray Resume All queued {started} download(s)"),
+                    );
+                    let msg = if started > 0 {
+                        format!("Resumed {started} queued download(s) from System Tray.")
+                    } else {
+                        "No queued or paused downloads to resume.".to_string()
+                    };
+                    let _ = app_bg.emit("vayulyn://toast", msg);
+                });
             }
             "pause_all" => {
                 let app_bg = app.clone();
