@@ -84,7 +84,7 @@ impl Default for EngineConfig {
             min_split_bytes: DEFAULT_MIN_SPLIT_BYTES,
             global_speed_limit_bps: None,
             max_retries_per_segment: 6,
-            user_agent: format!("Vayulyn/{} (Cross-Platform)", env!("CARGO_PKG_VERSION")),
+            user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
             connect_timeout_secs: 20,
             read_timeout_secs: 30,
             use_system_proxy: true,

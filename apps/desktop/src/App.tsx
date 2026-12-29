@@ -1101,7 +1101,7 @@ export default function App() {
                               <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
                                 <StatusBadge
                                   status={dl.status}
-                                  label={t.status[dl.status]}
+                                  label={t.status[dl.status] ?? dl.status}
                                 />
                                 <span className="tabular-nums font-mono">
                                   {formatBytes(dl.downloaded_bytes)} /{" "}
@@ -1840,7 +1840,7 @@ const StatusBadge: React.FC<{
       dot: "var(--warn)",
     },
   };
-  const c = colorMap[status];
+  const c = colorMap[status] ?? colorMap.failed;
   return (
     <span
       className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
@@ -1850,7 +1850,7 @@ const StatusBadge: React.FC<{
         className="h-1.5 w-1.5 rounded-full"
         style={{ backgroundColor: c.dot }}
       />
-      {label}
+      {label || status}
     </span>
   );
 };

@@ -137,10 +137,10 @@ pub async fn probe_url(
     // Attempt 2: Partial GET `Range: bytes=0-0`.
     match probe_partial_get(client, parsed_url.as_str(), &headers).await {
         Ok(meta) => Ok(meta),
-        Err(err @ VayulynError::LinkExpired { .. }) => Err(err),
+        Err(err @ VayulynError::LinkExpired { status, .. }) if status != 403 => Err(err),
         Err(_) => {
             // Attempt 3: Plain GET header-only fallback for eccentric servers that
-            // reject both HEAD (405/501) and Range headers (400/416).
+            // reject both HEAD (405/501) and Range headers (400/403/416).
             probe_plain_get_headers(client, parsed_url.as_str(), &headers).await
         }
     }

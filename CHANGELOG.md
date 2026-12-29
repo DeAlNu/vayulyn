@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-29
+
+### Fixed (Blank White Screen Crash & File-Hoster HTTP 403 Resolution)
+- **Fixed Blank White Screen on `LinkExpired` Status (`crates/core/src/store.rs`, `apps/desktop/src/App.tsx`):** Changed `DownloadStatus` serde attribute from `rename_all = "lowercase"` (which emitted `"linkexpired"`) to `rename_all = "snake_case"` (emitting `"link_expired"`, matching `StatusBadge`, `types.ts`, and `i18n.ts`), and added a defensive fallback in `StatusBadge` + unit test for `LinkExpired` serialization.
+- **Added React `ErrorBoundary` Recovery UI (`apps/desktop/src/main.tsx`):** Wrapped `<App />` in an error boundary that logs render exceptions to `vayulyn.log` and renders a clean recovery card with **Reload Interface** instead of a blank white screen.
+- **Browser-Compatible Default `User-Agent` (`crates/core/src/config.rs`):** Updated default HTTP client `User-Agent` to a standard Chrome desktop signature so CDNs and file hosters do not immediately reject requests with HTTP `403`.
+- **GET-First Landing-Page Resolution & Clear Cloudflare/CAPTCHA Reporting (`crates/core/src/probe.rs`, `crates/core/src/resolver.rs`):**
+  - `probe_url` now falls through to plain `GET` when a `Range: bytes=0-0` request returns `403` (keeping immediate `LinkExpired` on `401`/`410`).
+  - `resolve_direct_download` detects landing-page URLs (`#fragment` filename or extensionless ID paths) and fetches HTML directly via plain `GET` with `Accept` and `Accept-Language` headers before probing.
+  - Added clear `PermissionDenied` reporting when a host returns a `403`/`503` Cloudflare/CAPTCHA verification gate so users can open it in a browser or via the Vayulyn Extension.
+
 ## [0.9.0] - 2026-12-29
 
 ### Added (JDownloader-Pro Multi-Part Hoster Batch Engine & Live Dynamic Concurrency)

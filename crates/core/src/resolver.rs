@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, COOKIE, REFERER, SET_COOKIE};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, COOKIE, REFERER, SET_COOKIE};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -196,6 +196,50 @@ pub fn extract_direct_url_from_html(html: &str, base_url: &str) -> Option<String
     None
 }
 
+/// Returns `true` if a URL looks like an HTML download landing page rather than a direct binary.
+///
+/// Matches URLs that carry a `#fragment` filename (e.g., `https://host/id#archive.part01.rar`)
+/// or whose path lacks a file extension (e.g., `https://host/wszukvntl6f3`).
+#[must_use]
+pub fn looks_like_landing_page_url(clean_url: &str, has_fragment_name: bool) -> bool {
+    if has_fragment_name {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(clean_url) else {
+        return false;
+    };
+    let last_segment = parsed
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("");
+    if last_segment.is_empty() {
+        return true;
+    }
+    Path::new(last_segment).extension().is_none()
+}
+
+/// Checks HTTP status and response body for Cloudflare/CAPTCHA gates on `403`/`503` responses.
+fn classify_failed_landing_status(status: u16, url: &str, body_html: &str) -> VayulynError {
+    if (status == 403 || status == 503) && detects_captcha_gate(body_html) {
+        return VayulynError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "Host requires browser verification (HTTP {status} / CAPTCHA check) — open in browser or use Vayulyn Extension"
+            ),
+        ));
+    }
+    if matches!(status, 401 | 403 | 410) {
+        return VayulynError::LinkExpired {
+            status,
+            url: url.to_string(),
+        };
+    }
+    VayulynError::HttpStatus {
+        status,
+        url: url.to_string(),
+    }
+}
+
 /// Resolves a URL to its direct binary download target, inspecting HTML landing pages when needed.
 #[allow(clippy::too_many_lines)]
 pub async fn resolve_direct_download(
@@ -222,16 +266,30 @@ pub async fn resolve_direct_download(
         }
     }
 
-    let mut initial_meta = probe_url(client, &clean_request_url, extra_headers).await?;
-    if !is_html_content_type(initial_meta.content_type.as_deref()) {
-        apply_preferred_filename(&mut initial_meta, fragment_name.as_deref());
-        return Ok(ResolvedTarget {
-            original_url: raw_url.to_string(),
-            direct_url: initial_meta.final_url.clone(),
-            metadata: initial_meta,
-            extra_headers: extra_headers.clone(),
-            was_resolved: false,
-        });
+    let is_likely_landing =
+        looks_like_landing_page_url(&clean_request_url, fragment_name.is_some());
+    let mut initial_meta: Option<ProbeMetadata> = None;
+
+    if !is_likely_landing {
+        match probe_url(client, &clean_request_url, extra_headers).await {
+            Ok(mut meta) => {
+                if !is_html_content_type(meta.content_type.as_deref()) {
+                    apply_preferred_filename(&mut meta, fragment_name.as_deref());
+                    return Ok(ResolvedTarget {
+                        original_url: raw_url.to_string(),
+                        direct_url: meta.final_url.clone(),
+                        metadata: meta,
+                        extra_headers: extra_headers.clone(),
+                        was_resolved: false,
+                    });
+                }
+                initial_meta = Some(meta);
+            }
+            Err(VayulynError::LinkExpired { status: 403, .. }) => {
+                // Fall through to plain GET landing-page check in case server rejects HEAD/Range.
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     let mut headers = build_header_map(extra_headers);
@@ -241,6 +299,12 @@ pub async fn resolve_direct_download(
             reqwest::header::HeaderValue::from_static(
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             ),
+        );
+    }
+    if !headers.contains_key(ACCEPT_LANGUAGE) {
+        headers.insert(
+            ACCEPT_LANGUAGE,
+            reqwest::header::HeaderValue::from_static("en-US,en;q=0.9"),
         );
     }
 
@@ -253,10 +317,19 @@ pub async fn resolve_direct_download(
     let landing_final_url = resp.url().to_string();
 
     if !status.is_success() {
-        return Err(VayulynError::HttpStatus {
-            status: status.as_u16(),
-            url: clean_request_url,
-        });
+        let code = status.as_u16();
+        let body_text = if code == 403 || code == 503 {
+            resp.bytes().await.map_or_default(|b| {
+                String::from_utf8_lossy(&b[..b.len().min(MAX_LANDING_HTML_BYTES)]).into_owned()
+            })
+        } else {
+            String::new()
+        };
+        return Err(classify_failed_landing_status(
+            code,
+            &clean_request_url,
+            &body_text,
+        ));
     }
 
     let mut merged_headers = extra_headers.clone();
@@ -333,7 +406,7 @@ pub async fn resolve_direct_download(
     if detects_captcha_gate(&html) {
         return Err(VayulynError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "Requires browser verification (CAPTCHA / anti-bot check)",
+            "Host requires browser verification (CAPTCHA check) — open in browser or use Vayulyn Extension",
         )));
     }
 
@@ -343,10 +416,20 @@ pub async fn resolve_direct_download(
         )));
     }
 
+    let fallback_meta = initial_meta.unwrap_or_else(|| ProbeMetadata {
+        final_url: landing_final_url.clone(),
+        filename: ProbeMetadata::filename_from_url(&landing_final_url),
+        content_length: None,
+        supports_range: false,
+        etag: None,
+        last_modified: None,
+        content_type: get_ct,
+    });
+
     Ok(ResolvedTarget {
         original_url: raw_url.to_string(),
-        direct_url: initial_meta.final_url.clone(),
-        metadata: initial_meta,
+        direct_url: fallback_meta.final_url.clone(),
+        metadata: fallback_meta,
         extra_headers: merged_headers,
         was_resolved: false,
     })
@@ -652,5 +735,40 @@ mod tests {
     fn detects_captcha_and_offline_pages() {
         assert!(detects_captcha_gate("<div class=\"cf-turnstile\"></div>"));
         assert!(detects_offline_page("<h1>404 File Not Found</h1>").is_some());
+    }
+
+    #[test]
+    fn identifies_landing_page_urls_and_cloudflare_403_errors() {
+        assert!(looks_like_landing_page_url(
+            "https://fuckingfast.co/wszukvntl6f3",
+            true
+        ));
+        assert!(looks_like_landing_page_url(
+            "https://fuckingfast.co/wszukvntl6f3",
+            false
+        ));
+        assert!(!looks_like_landing_page_url(
+            "https://cdn.example.com/archive.part01.rar",
+            false
+        ));
+
+        let err = classify_failed_landing_status(
+            403,
+            "https://host.example/abc",
+            "<html><title>Just a moment...</title><div class=\"cf-turnstile\"></div></html>",
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 403"));
+        assert!(msg.contains("CAPTCHA"));
+
+        let plain_403 = classify_failed_landing_status(
+            403,
+            "https://host.example/expired",
+            "<html><body>Forbidden</body></html>",
+        );
+        assert!(matches!(
+            plain_403,
+            VayulynError::LinkExpired { status: 403, .. }
+        ));
     }
 }

@@ -14,7 +14,7 @@ use crate::segment::{Segment, SegmentStatus};
 
 /// Persistent lifecycle state of a download task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum DownloadStatus {
     Queued,
     Probing,
@@ -460,4 +460,21 @@ fn row_to_download_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadR
         created_at,
         updated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_status_serializes_link_expired_as_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&DownloadStatus::LinkExpired).expect("serialize"),
+            "\"link_expired\""
+        );
+        assert_eq!(
+            serde_json::from_str::<DownloadStatus>("\"link_expired\"").expect("deserialize"),
+            DownloadStatus::LinkExpired
+        );
+    }
 }
